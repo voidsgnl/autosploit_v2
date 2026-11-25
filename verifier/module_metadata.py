@@ -64,7 +64,12 @@ def _module_roots(custom_roots: list[str] | None = None, msf_path: str = "") -> 
 
 def parse_module_source(source: str) -> dict[str, Any]:
     """Extract CVE references and explicit platform labels without evaluating Ruby."""
-    cves = sorted({match.group(0).upper() for match in CVE_RE.finditer(source or "")})
+    # Only accept CVEs in explicit Metasploit References entries; a CVE
+    # mentioned incidentally in comments or prose is not module metadata.
+    cves = sorted({
+        "CVE-" + match.group(1).upper()
+        for match in CVE_REFERENCE_RE.finditer(source or "")
+    })
     platforms: set[str] = set()
     match = PLATFORM_RE.search(source or "")
     if match:

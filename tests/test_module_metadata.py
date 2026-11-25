@@ -38,6 +38,24 @@ update_info(info,
         self.assertEqual(hash_style["architectures"], ["x64"])
         self.assertEqual(hash_style["targets"], ["Windows Server"])
         self.assertEqual(hash_style["cves"], ["CVE-2022-12345"])
+        local_meta = parse_module_source("""
+class MetasploitModule < Msf::Exploit::Local
+  Privileged = true
+  SessionTypes = [ 'meterpreter', 'shell' ]
+end
+""")
+        self.assertEqual(local_meta["module_type"], "local")
+        self.assertIs(local_meta["privileged"], True)
+        self.assertEqual(local_meta["session_types"], ["meterpreter", "shell"])
+        remote_meta = parse_module_source("""
+class MetasploitModule < Msf::Exploit::Remote
+  'Privileged' => false
+  'SessionTypes' => [ 'shell' ]
+end
+""")
+        self.assertEqual(remote_meta["module_type"], "remote")
+        self.assertIs(remote_meta["privileged"], False)
+        self.assertEqual(remote_meta["session_types"], ["shell"])
         incidental = parse_module_source("# CVE-2020-99999 is only mentioned in a comment")
         self.assertEqual(incidental["cves"], [])
 

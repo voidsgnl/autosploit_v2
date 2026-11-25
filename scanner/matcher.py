@@ -202,7 +202,7 @@ def _version_in_nvd_ranges(
         identity = _cpe23_identity(str(cpe))
         if not identity:
             continue
-        if service_ids and identity not in service_ids:
+        if not service_ids or identity not in service_ids:
             continue
         cpe_version = _parse_version_tuple(_cpe_version(str(cpe)))
         if cpe_version and obs == cpe_version:
@@ -583,37 +583,31 @@ class StrictCandidateMatcher:
                 reasons.append(f"CPE evidence: {matched_cpes[0]}")
 
             version_matched = ""
-            if svc.version:
-                ver_clean = svc.version.strip()
-                in_nvd_range = any(
-                    _version_in_nvd_ranges(ver_clean, nvd_map[c])
-                    for c in matched_cves
-                    if c in nvd_map
+            version_status = "unknown"
+            if svc.version and matched_cves:
+                relevant_records = [
+                    nvd_map[cve] for cve in matched_cves if cve in nvd_map
+                ]
+                version_status = _version_range_status(
+                    svc.version,
+                    relevant_records,
+                    svc.cpe,
                 )
-                ver_tuple = _parse_version_tuple(ver_clean)
-                ver_underscore = ver_clean.replace(".", "_")
-
-                if in_nvd_range:
+                if version_status == "affected":
                     score += 25.0
-                    version_matched = ver_clean
-                    reasons.append(f"Version '{ver_clean}' confirmed in NVD affected range")
-                elif ver_clean in mod_lower or (ver_underscore and ver_underscore in mod_lower):
-                    score += 15.0
-                    version_matched = ver_clean
-                    reasons.append(f"Version '{ver_clean}' referenced in module path")
-                elif ver_tuple:
-                    mod_ver_match = VERSION_TOKEN_RE.search(mod_lower)
-                    if mod_ver_match:
-                        mod_ver = _parse_version_tuple(mod_ver_match.group(0))
-                        if mod_ver and len(mod_ver) >= 2 and len(ver_tuple) >= 2:
-                            if mod_ver[0] != ver_tuple[0] or abs(mod_ver[1] - ver_tuple[1]) > 2:
-                                score -= 15.0
-                                reasons.append(
-                                    f"Version mismatch: service={ver_clean}, module~={mod_ver_match.group(0)}"
-                                )
-                    if matched_cves and any(nvd_map.get(c, {}).get("version_ranges") for c in matched_cves):
-                        score -= 10.0
-                        reasons.append(f"Version '{ver_clean}' not confirmed inside NVD version range")
+                    version_matched = svc.version.strip()
+                    reasons.append(
+                        f"Version '{svc.version.strip()}' confirmed by matching NVD CPE affected range"
+                    )
+                elif version_status == "outside_range":
+                    score -= 10.0
+                    reasons.append(
+                        f"Version '{svc.version.strip()}' is outside the published NVD affected range"
+                    )
+                else:
+                    reasons.append(
+                        f"Version '{svc.version.strip()}' could not be confirmed against a matching NVD CPE"
+                    )
 
             if score < 20.0:
                 continue
@@ -628,7 +622,8 @@ class StrictCandidateMatcher:
                     matched_cves=matched_cves,
                     matched_cpes=matched_cpes,
                     matched_product=svc.product or svc.service_name,
-                    matched_version=version_matched or svc.version,
+                    matched_version=version_matched,
+                    version_status=version_status,
                     reasons=reasons,
                 )
             )

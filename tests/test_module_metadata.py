@@ -13,12 +13,16 @@ class ModuleMetadataTests(unittest.TestCase):
         parsed = parse_module_source("""
 class MetasploitModule < Msf::Exploit::Remote
   Platform = [ 'windows' ]
+  Arch = [ ARCH_X86, ARCH_X64 ]
+  Targets = [ ['Windows XP', {}] ]
   References = [
     [ 'CVE', '2024-12345' ]
   ]
 end
 """)
         self.assertEqual(parsed["platforms"], ["windows"])
+        self.assertEqual(parsed["architectures"], ["x64", "x86"])
+        self.assertEqual(parsed["targets"], ["Windows XP"])
         self.assertEqual(parsed["cves"], ["CVE-2024-12345"])
 
     def test_metadata_cve_reference_can_support_service_cve_match(self) -> None:

@@ -74,6 +74,8 @@ def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None
         if os_el is not None:
             best_acc = -1
             best_name = ""
+            best_arch_acc = -1
+            best_arch = ""
             for osmatch in os_el.findall("osmatch"):
                 name = (osmatch.get("name") or "").strip()
                 try:
@@ -83,9 +85,26 @@ def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None
                 if name and acc > best_acc:
                     best_acc = acc
                     best_name = name
+
+                for osclass in osmatch.findall("osclass"):
+                    arch = (osclass.get("arch") or "").strip().lower()
+                    try:
+                        arch_acc = int(osclass.get("accuracy") or osmatch.get("accuracy") or "0")
+                    except ValueError:
+                        arch_acc = 0
+                    if arch and arch_acc > best_arch_acc:
+                        best_arch_acc = arch_acc
+                        best_arch = arch
+
             if best_name and best_acc >= target.os_accuracy:
                 target.os_name = best_name
                 target.os_accuracy = best_acc
+            # Architecture is only useful as a hard compatibility signal when
+            # Nmap's OS-class confidence is high. Keep weaker evidence for display
+            # and future analysis, but do not let it exclude modules.
+            if best_arch and best_arch_acc >= target.architecture_accuracy:
+                target.architecture = best_arch
+                target.architecture_accuracy = best_arch_acc
 
         ports_el = host_el.find("ports")
         if ports_el is None:

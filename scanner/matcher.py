@@ -122,6 +122,7 @@ FAMILY_PATH_TOKENS: dict[ServiceFamily, tuple[str, ...]] = {
 PRODUCT_EXCLUSIVE_TOKENS: frozenset[str] = frozenset({
     # Apache sub-projects (not httpd itself)
     "airflow", "continuum", "couchdb", "druid", "flink", "hadoop",
+    "james", "superset", "apisix", "text4shell",
     "hbase", "hive", "hugegraph", "kafka", "karaf", "nifi", "ofbiz",
     "ranger", "solr", "spark", "struts", "zookeeper",
     # App servers / runtimes / frameworks

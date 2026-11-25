@@ -87,10 +87,21 @@ end
             target,
             svc,
             [module],
-            module_metadata={module: {"cves": ["CVE-2024-12345"], "platforms": []}},
+            module_metadata={
+                module: {
+                    "cves": ["CVE-2024-12345"],
+                    "platforms": [],
+                    "module_type": "local",
+                    "privileged": True,
+                    "session_types": ["meterpreter"],
+                }
+            },
         )
         self.assertEqual([candidate.module for candidate in ranked], [module])
         self.assertIn("CVE-2024-12345", ranked[0].matched_cves)
+        self.assertIn("Local exploit: requires an existing session", ranked[0].prerequisites)
+        self.assertIn("Requires elevated privileges", ranked[0].prerequisites)
+        self.assertIn("Required session type(s): meterpreter", ranked[0].prerequisites)
 
     def test_explicit_windows_module_is_rejected_for_linux_target(self) -> None:
         target = HostTarget(ip="192.0.2.21", os_name="Linux")

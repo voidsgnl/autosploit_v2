@@ -407,6 +407,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
     # ── Stage 3: Candidate matching & ranking ────────────────────────────────
     modules = _load_modules(args.modules_file, msf_path=msf_path, ruby_exec=ruby_exec)
     module_metadata = discover_msf_module_metadata(modules, msf_path=msf_path)
+    console.print(
+        f"[dim]Loaded local metadata for {len(module_metadata)}/{len(modules)} Metasploit modules.[/dim]"
+    )
     matcher = StrictCandidateMatcher(max_candidates_per_port=args.max_candidates_per_service)
     all_services = [
         (host, svc)

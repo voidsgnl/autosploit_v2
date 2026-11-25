@@ -47,6 +47,11 @@ end
         self.assertEqual(local_meta["module_type"], "local")
         self.assertIs(local_meta["privileged"], True)
         self.assertEqual(local_meta["session_types"], ["meterpreter", "shell"])
+        self.assertEqual(local_meta["check_support"], "unknown")
+        explicit_check = parse_module_source("""\nclass MetasploitModule < Msf::Exploit::Remote\n  def check\n    CheckCode::Safe\n  end\nend\n""")
+        self.assertEqual(explicit_check["check_support"], "supported")
+        comment_only = parse_module_source("# def check\n# check is not implemented here")
+        self.assertEqual(comment_only["check_support"], "unknown")
         remote_meta = parse_module_source("""
 class MetasploitModule < Msf::Exploit::Remote
   'Privileged' => false
@@ -94,12 +99,15 @@ end
                     "module_type": "local",
                     "privileged": True,
                     "session_types": ["meterpreter"],
+                    "check_support": "supported",
                 }
             },
         )
         self.assertEqual([candidate.module for candidate in ranked], [module])
         self.assertIn("CVE-2024-12345", ranked[0].matched_cves)
         self.assertEqual(ranked[0].module_type, "local")
+        self.assertTrue(ranked[0].supports_check)
+        self.assertEqual(ranked[0].check_support, "supported")
         self.assertIn("Local exploit: requires an existing session", ranked[0].prerequisites)
         self.assertIn("Requires elevated privileges", ranked[0].prerequisites)
         self.assertIn("Required session type(s): meterpreter", ranked[0].prerequisites)

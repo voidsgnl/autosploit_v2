@@ -404,7 +404,7 @@ class StrictCandidateMatcher:
             # or dynamic platform declarations are deliberately not treated as proof.
             declared_platforms = {str(p).lower() for p in mod_meta.get("platforms", [])}
             known_platforms = {
-                "linux": {"linux", "unix", "bsd"},
+                "linux": {"linux", "unix"},
                 "windows": {"windows"},
                 "osx": {"osx", "macos", "darwin"},
             }

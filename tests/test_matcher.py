@@ -98,6 +98,31 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual(ranked[0].version_status, "unknown")
         self.assertEqual(ranked[0].matched_version, "")
 
+    def test_cpe22_service_identity_matches_nvd_cpe23_range(self) -> None:
+        target = HostTarget(ip="192.0.2.34")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.cpe = ["cpe:/a:apache:http_server:2.4.49"]
+        svc.family = ServiceFamily.WEB
+        svc.nse_cves = ["CVE-2024-12345"]
+        nvd = {
+            "CVE-2024-12345": {
+                "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+                "version_ranges": [{
+                    "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                    "versionStartIncluding": "2.4.49",
+                    "versionEndIncluding": "2.4.49",
+                }],
+            }
+        }
+        ranked = self.matcher.match_port(
+            target, svc, ["exploit/multi/http/apache_generic"], nvd_by_cve=nvd
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0].version_status, "affected")
+
     def test_module_path_version_is_not_version_compatibility_evidence(self) -> None:
         target = HostTarget(ip="192.0.2.33")
         svc = target.get_or_create_port(80)

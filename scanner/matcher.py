@@ -165,11 +165,14 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
 
 
 def _cpe23_identity(cpe: str) -> tuple[str, str, str] | None:
-    """Return CPE 2.3 part/vendor/product; reject malformed or wildcard identities."""
+    """Return CPE part/vendor/product for 2.2 URI or 2.3 formatted identifiers."""
     parts = (cpe or "").strip().split(":")
-    if len(parts) < 6 or parts[0] != "cpe" or parts[1] != "2.3":
+    if len(parts) >= 6 and parts[0] == "cpe" and parts[1] == "2.3":
+        part, vendor, product = (value.lower() for value in parts[2:5])
+    elif len(parts) >= 5 and parts[0] == "cpe" and parts[1].startswith("/"):
+        part, vendor, product = (parts[1][1:].lower(), parts[2].lower(), parts[3].lower())
+    else:
         return None
-    part, vendor, product = (value.lower() for value in parts[2:5])
     if not vendor or not product or vendor in ("*", "-") or product in ("*", "-"):
         return None
     return part, vendor, product
@@ -177,7 +180,11 @@ def _cpe23_identity(cpe: str) -> tuple[str, str, str] | None:
 
 def _cpe_version(cpe: str) -> str:
     parts = (cpe or "").strip().split(":")
-    return parts[5] if len(parts) > 5 and parts[0:2] == ["cpe", "2.3"] else ""
+    if len(parts) >= 6 and parts[0:2] == ["cpe", "2.3"]:
+        return parts[5]
+    if len(parts) >= 5 and parts[0] == "cpe" and parts[1].startswith("/"):
+        return parts[4]
+    return ""
 
 
 def _version_in_nvd_ranges(

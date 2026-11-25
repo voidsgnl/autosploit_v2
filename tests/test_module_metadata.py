@@ -1,0 +1,61 @@
+"""Tests for safe extraction of local Metasploit module metadata."""
+from __future__ import annotations
+
+import unittest
+
+from core.models import HostTarget, ServiceFamily
+from scanner.matcher import StrictCandidateMatcher
+from verifier.module_metadata import parse_module_source
+
+
+class ModuleMetadataTests(unittest.TestCase):
+    def test_extracts_cve_and_simple_platform_declaration(self) -> None:
+        parsed = parse_module_source("""
+class MetasploitModule < Msf::Exploit::Remote
+  Platform = [ 'windows' ]
+  References = [
+    [ 'CVE', '2024-12345' ]
+  ]
+end
+""")
+        self.assertEqual(parsed["platforms"], ["windows"])
+        self.assertEqual(parsed["cves"], ["CVE-2024-12345"])
+
+    def test_metadata_cve_reference_can_support_service_cve_match(self) -> None:
+        target = HostTarget(ip="192.0.2.20")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.family = ServiceFamily.WEB
+        svc.nse_cves = ["CVE-2024-12345"]
+        module = "exploit/multi/http/generic_issue"
+
+        ranked = StrictCandidateMatcher().match_port(
+            target,
+            svc,
+            [module],
+            module_metadata={module: {"cves": ["CVE-2024-12345"], "platforms": []}},
+        )
+        self.assertEqual([candidate.module for candidate in ranked], [module])
+        self.assertIn("CVE-2024-12345", ranked[0].matched_cves)
+
+    def test_explicit_windows_module_is_rejected_for_linux_target(self) -> None:
+        target = HostTarget(ip="192.0.2.21", os_name="Linux")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.family = ServiceFamily.WEB
+        svc.nse_cves = ["CVE-2024-12345"]
+        module = "exploit/multi/http/generic_issue"
+
+        ranked = StrictCandidateMatcher().match_port(
+            target,
+            svc,
+            [module],
+            module_metadata={module: {"cves": ["CVE-2024-12345"], "platforms": ["windows"]}},
+        )
+        self.assertEqual(ranked, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

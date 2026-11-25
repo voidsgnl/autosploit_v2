@@ -1,0 +1,267 @@
+<div align="center">
+
+# 🔐 AutoSploit v2
+
+### Authorized reconnaissance, intelligent matching, and evidence-based verification
+
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Nmap](https://img.shields.io/badge/Nmap-required-2F7D32)](https://nmap.org/)
+[![Metasploit](https://img.shields.io/badge/Metasploit-optional-1F4E79)](https://www.metasploit.com/)
+[![Stars](https://img.shields.io/github/stars/voidsgnl/autosploit_v2?style=social)](https://github.com/voidsgnl/autosploit_v2/stargazers)
+
+**Discover → Correlate → Match → Verify → Report**
+
+[Quick Start](#-quick-start) · [Features](#-features) · [Usage](#-usage) · [Pipeline](#-pipeline) · [Testing](#-testing)
+
+</div>
+
+---
+
+> [!CAUTION]
+> **Authorized use only.** Run this tool exclusively against systems you own or are explicitly approved to assess. Live verification and exploitation may affect availability, integrity, and security monitoring.
+
+AutoSploit v2 discovers network services, correlates service and threat-intelligence clues, ranks Metasploit modules, and produces structured verification reports for controlled security assessments.
+
+## ✨ Features
+
+<table>
+<tr>
+<td width="50%">
+
+### 🔎 Discovery
+
+- IP, hostname, CIDR, and target-file inputs
+- Iterative Nmap service and NSE discovery
+- Banners, CPEs, OS clues, and open ports
+- Configurable CIDR expansion limits
+
+</td>
+<td width="50%">
+
+### 🧠 Intelligence
+
+- Optional Shodan host enrichment
+- NVD 2.0 CVE and affected-range lookup
+- Product, version, CPE, and CVE correlation
+- TTL-based local NVD caching
+
+</td>
+</tr>
+<tr>
+<td>
+
+### 🎯 Candidate Matching
+
+- Strict Metasploit module ranking
+- Score filtering and per-service limits
+- Module prerequisites and match reasons
+- Evidence-aware candidate selection
+
+</td>
+<td>
+
+### 🛡️ Verification
+
+- Safe `--dry-run` fallback analysis
+- Metasploit `check` support
+- Interactive or `-y` authorization
+- JSON session reports
+
+</td>
+</tr>
+</table>
+
+## 📦 Requirements
+
+- Python 3.11+
+- Nmap
+- Metasploit Framework for live verification
+- Linux or a Linux-compatible environment
+- `sudo` for operations that require elevated privileges
+- Optional Shodan and NVD API keys
+
+## 🚀 Quick Start
+
+### Install
+
+The installer creates `.venv`, installs dependencies, creates `.env`, and enables the launcher scripts:
+
+```bash
+chmod +x install.sh
+./install.sh
+```
+
+Or install manually:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install --no-build-isolation --no-deps -e .
+cp .env.example .env
+```
+
+### Configure optional API keys
+
+```dotenv
+# .env
+SHODAN_API_KEY=your_shodan_key
+NVD_API_KEY=your_nvd_key
+```
+
+`.env` is excluded by `.gitignore` and should never be committed.
+
+### Run a safe dry-run
+
+```bash
+sudo ./start.sh -t 127.0.0.1 --dry-run
+```
+
+The launcher loads `.env`, uses `.venv/bin/python` when available, and re-launches with `sudo` when required.
+
+## 💻 Usage
+
+### Target a single host
+
+```bash
+sudo ./start.sh -t 192.168.1.10 --dry-run
+```
+
+### Scan a CIDR range
+
+```bash
+sudo ./start.sh -t 192.168.1.0/28 --max-hosts 16 --dry-run -y
+```
+
+### Use a target file
+
+```text
+# targets.txt
+192.168.1.10
+lab.example.local
+192.168.1.0/28
+```
+
+```bash
+sudo ./start.sh -T targets.txt --dry-run -y
+```
+
+### Use a module list
+
+```text
+# modules.txt
+exploit/multi/http/apache_normalize_path_rce
+exploit/linux/ssh/example
+```
+
+```bash
+sudo ./start.sh \
+  -t 192.168.1.10 \
+  --modules-file modules.txt \
+  --dry-run \
+  -y
+```
+
+### Live Metasploit verification
+
+```bash
+sudo ./start.sh \
+  -t 192.168.1.10 \
+  --workspace lab_assessment \
+  --lhost 192.168.1.5 \
+  --lport 4444 \
+  --report-dir ./reports
+```
+
+Remove `--dry-run` only after confirming authorization and reviewing the selected modules.
+
+## 🧭 Command Reference
+
+| Option | Description |
+|:--|:--|
+| `-t, --target` | IP, hostname, comma-separated targets, or CIDR range |
+| `-T, --targets-file` | File containing targets; `#` lines are comments |
+| `--max-hosts` | Maximum CIDR hosts to expand; default `4096` |
+| `--modules-file` | Metasploit module paths, one per line |
+| `--msf-path` | Explicit `msfconsole` binary path |
+| `--ruby-exec` | Run `msfconsole` through Ruby |
+| `--sudo` | Prefix Metasploit invocations with `sudo -n` |
+| `--workspace` | Metasploit workspace; default `default` |
+| `--lhost` | Local listener IP |
+| `--lport` | Local listener port; default `4444` |
+| `--max-candidates-per-service` | Maximum ranked candidates; default `5` |
+| `--min-score` | Minimum candidate score; default `1.0` |
+| `--dry-run` | Skip live checks and exploitation |
+| `-y, --yes` | Auto-approve authorized verification prompts |
+| `--report-dir` | Session JSON output directory |
+| `--config` | JSON configuration file |
+
+Display the complete built-in help:
+
+```bash
+./start.sh --help
+```
+
+## 🔄 Pipeline
+
+```mermaid
+flowchart LR
+    A[Target Resolution] --> B[Nmap Discovery]
+    B --> C[Shodan / NVD Enrichment]
+    C --> D[Strict Module Matching]
+    D --> E[Check / Fallback Analysis]
+    E --> F[Authorization Gate]
+    F --> G[Optional Execution]
+    G --> H[JSON Session Report]
+```
+
+## 📊 Session Reports
+
+Reports are written as `report_*.json`.
+
+- **Default:** `~/.local/state/autosploit_v2`
+- **Custom:** `--report-dir ./reports`
+- **Contents:** targets, open services, candidates, verdicts, and executions
+
+Generated `reports/` output is excluded by `.gitignore`.
+
+## ⚙️ Configuration
+
+The default settings live in [config/defaults.json](config/defaults.json).
+
+```bash
+sudo ./start.sh \
+  -t 127.0.0.1 \
+  --config config/defaults.json \
+  --dry-run
+```
+
+CLI arguments override resolved configuration values.
+
+## 🧪 Testing
+
+<details>
+<summary><strong>Run with pytest</strong></summary>
+
+```bash
+python -m pytest -v
+```
+
+</details>
+
+<details>
+<summary><strong>Run with unittest discovery</strong></summary>
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+</details>
+
+---
+
+<div align="center">
+
+Built for controlled security assessments and authorized testing.
+
+</div>

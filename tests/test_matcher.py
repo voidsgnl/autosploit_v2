@@ -198,6 +198,47 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual(matched_names, ["exploit/linux/postgres/postgres_payload"])
 
 
+    def test_freebsd_target_is_not_misclassified_as_linux(self) -> None:
+        target = HostTarget(ip="192.0.2.80", os_name="FreeBSD 13.2")
+        svc = target.get_or_create_port(22)
+        svc.service_name = "ssh"
+        svc.product = "OpenSSH"
+        svc.family = ServiceFamily.SSH
+
+        bsd_module = "exploit/freebsd/ssh/openssh_example"
+        linux_module = "exploit/linux/ssh/openssh_example"
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            [bsd_module, linux_module],
+            module_metadata={
+                bsd_module: {"platforms": ["freebsd"]},
+                linux_module: {"platforms": ["linux"]},
+            },
+        )
+        self.assertEqual([candidate.module for candidate in ranked], [bsd_module])
+
+    def test_bsd_service_fingerprint_is_separate_from_linux(self) -> None:
+        target = HostTarget(ip="192.0.2.81")
+        svc = target.get_or_create_port(22)
+        svc.service_name = "ssh"
+        svc.product = "OpenSSH"
+        svc.extrainfo = "FreeBSD"
+        svc.family = ServiceFamily.SSH
+
+        bsd_module = "exploit/freebsd/ssh/openssh_example"
+        linux_module = "exploit/linux/ssh/openssh_example"
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            [bsd_module, linux_module],
+            module_metadata={
+                bsd_module: {"platforms": ["bsd"]},
+                linux_module: {"platforms": ["linux"]},
+            },
+        )
+        self.assertEqual([candidate.module for candidate in ranked], [bsd_module])
+
     def test_family_similarity_alone_does_not_create_candidates(self) -> None:
         target = HostTarget(ip="192.0.2.10")
         svc = target.get_or_create_port(80, "tcp")

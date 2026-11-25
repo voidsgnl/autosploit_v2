@@ -159,7 +159,7 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
     if not match:
         return None
     try:
-        return tuple(int(part) for part in match.group(0).split("."))
+        return tuple(int(part) for part in match.group(0).lstrip("vV").split("."))
     except ValueError:
         return None
 

@@ -1,11 +1,13 @@
 """Tests for safe extraction of local Metasploit module metadata."""
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from core.models import HostTarget, ServiceFamily
 from scanner.matcher import StrictCandidateMatcher
-from verifier.module_metadata import parse_module_source
+from verifier.module_metadata import discover_msf_module_metadata, parse_module_source
 
 
 class ModuleMetadataTests(unittest.TestCase):
@@ -38,6 +40,21 @@ update_info(info,
         self.assertEqual(hash_style["cves"], ["CVE-2022-12345"])
         incidental = parse_module_source("# CVE-2020-99999 is only mentioned in a comment")
         self.assertEqual(incidental["cves"], [])
+
+    def test_discovers_metadata_from_local_module_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            module_file = Path(temp_dir) / "linux" / "local_test.rb"
+            module_file.parent.mkdir(parents=True)
+            module_file.write_text(
+                "Platform = ['linux']\\nReferences = [['CVE', '2023-12345']]\\n",
+                encoding="utf-8",
+            )
+            metadata = discover_msf_module_metadata(
+                ["exploit/linux/local_test"],
+                custom_roots=[temp_dir],
+            )
+        self.assertEqual(metadata["exploit/linux/local_test"]["platforms"], ["linux"])
+        self.assertEqual(metadata["exploit/linux/local_test"]["cves"], ["CVE-2023-12345"])
 
     def test_metadata_cve_reference_can_support_service_cve_match(self) -> None:
         target = HostTarget(ip="192.0.2.20")

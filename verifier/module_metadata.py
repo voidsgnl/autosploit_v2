@@ -19,6 +19,7 @@ PLATFORM_RE = re.compile(
     re.MULTILINE,
 )
 QUOTED_RE = re.compile(r"""['"]([A-Za-z0-9_+-]+)['"]""")
+TARGET_NAME_RE = re.compile(r"""['"]([^'"]+)['"]""")
 CONSTANT_RE = re.compile(r"\b(?:Msf::)?(?:Module::)?Platform::([A-Za-z0-9_]+)")
 ARCH_RE = re.compile(
     r"""(?:^\s*Arch\s*=\s*(?:\[([^\]]*)\]|([^\n]+))|['"]?Arch['"]?\s*=>\s*(?:\[([^\]]*)\]|([^,\n]+)))""",
@@ -91,7 +92,9 @@ def parse_module_source(source: str) -> dict[str, Any]:
     target_decl = next((value for value in targets_match.groups() if value is not None), "") if targets_match else ""
     target_names = []
     if target_decl:
-        target_names = list(dict.fromkeys(QUOTED_RE.findall(target_decl)))
+        target_names = list(dict.fromkeys(
+            value.strip() for value in TARGET_NAME_RE.findall(target_decl) if value.strip()
+        ))
 
     return {
         "cves": cves,

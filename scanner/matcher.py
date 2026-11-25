@@ -9,7 +9,7 @@ from core.models import CandidateModule, HostTarget, PortService, ServiceFamily
 
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
-VERSION_TOKEN_RE = re.compile(r"\d+(?:\.\d+){1,3}")
+VERSION_TOKEN_RE = re.compile(r"v?\d+(?:\.\d+){1,3}", re.IGNORECASE)
 
 STOPWORDS: frozenset[str] = frozenset({
     "server", "daemon", "service", "net", "http", "https", "www", "web", "unknown", "tcpwrapped",
@@ -155,7 +155,7 @@ GENERIC_PRODUCT_PATTERNS: tuple[str, ...] = (
 
 
 def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
-    match = VERSION_TOKEN_RE.search(raw or "")
+    match = VERSION_TOKEN_RE.fullmatch((raw or "").strip())
     if not match:
         return None
     try:
@@ -647,6 +647,7 @@ class StrictCandidateMatcher:
         targets: Iterable[HostTarget],
         modules: Iterable[str],
         nvd_by_cve: dict[str, dict[str, Any]] | None = None,
+        module_metadata: dict[str, dict[str, Any]] | None = None,
     ) -> list[CandidateModule]:
         """Rank candidates across all hosts and open ports."""
         all_candidates: list[CandidateModule] = []
@@ -655,7 +656,13 @@ class StrictCandidateMatcher:
             for svc in target.ports.values():
                 if svc.state == "open":
                     all_candidates.extend(
-                        self.match_port(target, svc, module_list, nvd_by_cve=nvd_by_cve)
+                        self.match_port(
+                            target,
+                            svc,
+                            module_list,
+                            nvd_by_cve=nvd_by_cve,
+                            module_metadata=module_metadata,
+                        )
                     )
         all_candidates.sort(key=lambda c: (-c.score, c.target_ip, c.port, c.module))
         return all_candidates

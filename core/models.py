@@ -114,6 +114,7 @@ class CandidateModule:
     matched_product: str = ""
     matched_version: str = ""
     version_status: str = "unknown"  # affected, outside_range, or unknown
+    module_type: str = "unknown"  # remote, local, or unknown
     reasons: list[str] = field(default_factory=list)
     prerequisites: list[str] = field(default_factory=list)
     module_options: dict[str, str] = field(default_factory=dict)

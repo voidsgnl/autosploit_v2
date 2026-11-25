@@ -163,6 +163,30 @@ GENERIC_PRODUCT_PATTERNS: tuple[str, ...] = (
 )
 
 
+def _normalize_architecture(raw: str) -> str:
+    """Normalize common Nmap and Metasploit architecture labels."""
+    value = (raw or "").strip().lower().replace("-", "_").replace(" ", "")
+    aliases = {
+        "amd64": "x64",
+        "x86_64": "x64",
+        "x86_64h": "x64",
+        "i386": "x86",
+        "i486": "x86",
+        "i586": "x86",
+        "i686": "x86",
+        "i86pc": "x86",
+        "armle": "arm",
+        "armv5": "arm",
+        "armv6": "arm",
+        "armv7": "arm",
+        "aarch64": "arm64",
+        "armv8": "arm64",
+        "ppc": "powerpc",
+        "ppc64": "powerpc64",
+    }
+    return aliases.get(value, value)
+
+
 def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
     match = VERSION_TOKEN_RE.fullmatch((raw or "").strip())
     if not match:
@@ -533,6 +557,22 @@ class StrictCandidateMatcher:
             }
             compatible = known_platforms.get(os_key, set())
             if compatible and recognized and not (declared_platforms & compatible):
+                continue
+
+            # Architecture is enforced only when Nmap supplied a high-confidence
+            # OS-class architecture and the module has a static Arch declaration.
+            # Missing/dynamic declarations and weak host evidence remain unknown.
+            declared_arches = {
+                _normalize_architecture(str(arch))
+                for arch in mod_meta.get("architectures", [])
+                if str(arch).strip()
+            }
+            host_arch = (
+                _normalize_architecture(target.architecture)
+                if target.architecture and target.architecture_accuracy >= 80
+                else ""
+            )
+            if host_arch and declared_arches and host_arch not in declared_arches:
                 continue
 
             # 1. Platform OS hard-block

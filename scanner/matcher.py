@@ -337,12 +337,14 @@ class StrictCandidateMatcher:
         svc: PortService,
         modules: Iterable[str],
         nvd_by_cve: dict[str, dict[str, Any]] | None = None,
+        module_metadata: dict[str, dict[str, Any]] | None = None,
     ) -> list[CandidateModule]:
         """Score and rank candidate modules for one open PortService."""
         if svc.state != "open":
             return []
 
         nvd_map = nvd_by_cve or {}
+        metadata_map = module_metadata or {}
         # Host-wide CVEs are not assigned to every port. Only use CVEs
         # explicitly associated with this service.
         svc_cves = set(
@@ -392,7 +394,24 @@ class StrictCandidateMatcher:
             if not mod:
                 continue
             mod_lower = mod.lower()
-            mod_cves = self._extract_module_cves(mod)
+            mod_meta = metadata_map.get(mod, {})
+            mod_cves = sorted(set(self._extract_module_cves(mod)) | {
+                str(cve).upper() for cve in mod_meta.get("cves", [])
+                if CVE_RE.fullmatch(str(cve))
+            })
+
+            # Explicit source metadata can rule out a platform mismatch. Unknown
+            # or dynamic platform declarations are deliberately not treated as proof.
+            declared_platforms = {str(p).lower() for p in mod_meta.get("platforms", [])}
+            known_platforms = {
+                "linux": {"linux", "unix", "bsd"},
+                "windows": {"windows"},
+                "osx": {"osx", "macos", "darwin"},
+            }
+            compatible = known_platforms.get(os_key, set())
+            recognized = declared_platforms & {"linux", "unix", "bsd", "windows", "osx", "macos", "darwin"}
+            if compatible and recognized and not (declared_platforms & compatible):
+                continue
 
             # 1. Platform OS hard-block
             if blocked_prefixes and any(mod_lower.startswith(p) for p in blocked_prefixes):

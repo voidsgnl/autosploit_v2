@@ -513,14 +513,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         # Conventional shell status for SIGINT; context managers and subprocess
         # cleanup run while the exception unwinds.
-        console.print("\\n[warn]Interrupted by user (Ctrl+C). Shutting down cleanly.[/warn]")
+        console.print("\nInterrupted by user (Ctrl+C). Shutting down cleanly.", style="bold yellow")
         return 130
     except Exception as exc:
-        console.print(f"\\n[err]AutoSploit stopped safely: {exc}[/err]")
+        console.print(f"\nAutoSploit stopped safely: {exc}", style="bold red")
         if os.environ.get("AUTOSPLOIT_DEBUG", "").lower() in {"1", "true", "yes"}:
             traceback.print_exc(file=sys.stderr)
         else:
-            console.print("[dim]Set AUTOSPLOIT_DEBUG=1 to display the traceback.[/dim]")
+            console.print("Set AUTOSPLOIT_DEBUG=1 to display the traceback.", style="dim")
         return 1
 
 

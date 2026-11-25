@@ -254,6 +254,14 @@ def _version_range_status(
     if not service_ids:
         return "unknown"
 
+    for record in nvd_records:
+        for cpe in record.get("cpes") or []:
+            identity = _cpe23_identity(str(cpe))
+            if identity in service_ids:
+                exact_version = _parse_version_tuple(_cpe_version(str(cpe)))
+                if exact_version and obs == exact_version:
+                    return "affected"
+
     has_applicable_range = False
     for record in nvd_records:
         for bounds in record.get("version_ranges") or []:

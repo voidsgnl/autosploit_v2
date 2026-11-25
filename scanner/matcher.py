@@ -164,15 +164,63 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
         return None
 
 
-def _version_in_nvd_ranges(version_str: str, nvd_record: dict[str, Any]) -> bool:
-    """Check whether observed version falls inside NVD CPE versionStart/End bounds."""
+def _cpe23_identity(cpe: str) -> tuple[str, str, str] | None:
+    """Return CPE 2.3 part/vendor/product; reject malformed or wildcard identities."""
+    parts = (cpe or "").strip().split(":")
+    if len(parts) < 6 or parts[0] != "cpe" or parts[1] != "2.3":
+        return None
+    part, vendor, product = (value.lower() for value in parts[2:5])
+    if not vendor or not product or vendor in ("*", "-") or product in ("*", "-"):
+        return None
+    return part, vendor, product
+
+
+def _cpe_version(cpe: str) -> str:
+    parts = (cpe or "").strip().split(":")
+    return parts[5] if len(parts) > 5 and parts[0:2] == ["cpe", "2.3"] else ""
+
+
+def _version_in_nvd_ranges(
+    version_str: str,
+    nvd_record: dict[str, Any],
+    service_cpes: list[str] | None = None,
+) -> bool:
+    """Return True only when an NVD affected range matches this service CPE identity."""
     obs = _parse_version_tuple(version_str)
     if not obs:
         return False
 
-    for bounds in nvd_record.get("version_ranges") or []:
+    service_ids = {identity for identity in (
+        _cpe23_identity(cpe) for cpe in (service_cpes or [])
+    ) if identity}
+    ranges = nvd_record.get("version_ranges") or []
+    exact_cpes = nvd_record.get("cpes") or []
+
+    # Exact-version CPE matches are direct evidence, but only for the same
+    # vendor/product identity when service CPEs are available.
+    for cpe in exact_cpes:
+        identity = _cpe23_identity(str(cpe))
+        if not identity:
+            continue
+        if service_ids and identity not in service_ids:
+            continue
+        cpe_version = _parse_version_tuple(_cpe_version(str(cpe)))
+        if cpe_version and obs == cpe_version:
+            return True
+
+    for bounds in ranges:
         if not isinstance(bounds, dict):
             continue
+        criteria = _cpe23_identity(str(bounds.get("criteria") or ""))
+        if not criteria:
+            continue
+        if service_ids and criteria not in service_ids:
+            continue
+        if not service_ids:
+            # Without a service CPE, do not infer a product match from a
+            # version number alone.
+            continue
+
         start_inc = _parse_version_tuple(str(bounds.get("versionStartIncluding") or ""))
         start_exc = _parse_version_tuple(str(bounds.get("versionStartExcluding") or ""))
         end_inc = _parse_version_tuple(str(bounds.get("versionEndIncluding") or ""))
@@ -189,6 +237,34 @@ def _version_in_nvd_ranges(version_str: str, nvd_record: dict[str, Any]) -> bool
         if any((start_inc, start_exc, end_inc, end_exc)):
             return True
     return False
+
+
+def _version_range_status(
+    version_str: str,
+    nvd_records: list[dict[str, Any]],
+    service_cpes: list[str],
+) -> str:
+    """Classify version evidence as affected, outside_range, or unknown."""
+    obs = _parse_version_tuple(version_str)
+    if not obs:
+        return "unknown"
+    service_ids = {identity for identity in (
+        _cpe23_identity(cpe) for cpe in service_cpes
+    ) if identity}
+    if not service_ids:
+        return "unknown"
+
+    has_applicable_range = False
+    for record in nvd_records:
+        for bounds in record.get("version_ranges") or []:
+            if not isinstance(bounds, dict):
+                continue
+            if _cpe23_identity(str(bounds.get("criteria") or "")) not in service_ids:
+                continue
+            has_applicable_range = True
+            if _version_in_nvd_ranges(version_str, {"version_ranges": [bounds]}, service_cpes):
+                return "affected"
+    return "outside_range" if has_applicable_range else "unknown"
 
 
 def _detect_db_subtype(text: str) -> str:

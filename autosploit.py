@@ -78,99 +78,90 @@ def load_config(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="autosploit.py",
-        description="AutoSploit v2 — modular reconnaissance, candidate matching, and MSF verification.",
+        prog="autosploit",
+        description=(
+            "AutoSploit v2 — modular reconnaissance, candidate matching, "
+            "and Metasploit verification."
+        ),
+        formatter_class=lambda prog: argparse.HelpFormatter(
+            prog, width=100, max_help_position=32
+        ),
     )
-    parser.add_argument(
-        "-t",
-        "--target",
-        nargs="+",
-        default=[],
-        help="Target IP, hostname, comma-separated list, or CIDR (e.g. 192.168.1.0/24)",
+
+    targets = parser.add_argument_group("Target selection")
+    targets.add_argument(
+        "-t", "--target", nargs="+", default=[],
+        help="Target IP, hostname, comma-separated list, or CIDR.",
     )
-    parser.add_argument(
-        "-T",
-        "--targets-file",
-        default="",
-        help="Path to file containing targets (IPs, hostnames, CIDRs; '#' comments allowed)",
+    targets.add_argument(
+        "-T", "--targets-file", default="",
+        help="File containing targets (IPs, hostnames, or CIDRs; '#' comments allowed).",
     )
-    parser.add_argument(
-        "--max-hosts",
-        type=int,
-        default=4096,
-        help="Maximum expanded hosts allowed from CIDR ranges (default: 4096)",
+    targets.add_argument(
+        "--max-hosts", type=int, default=4096,
+        help="Maximum expanded hosts allowed from CIDR ranges (default: 4096).",
     )
-    parser.add_argument(
-        "--modules-file",
-        default="",
-        help="Optional text file listing Metasploit module paths (one per line)",
+
+    msf = parser.add_argument_group("Metasploit configuration")
+    msf.add_argument(
+        "--modules-file", default="",
+        help="Optional file listing Metasploit module paths (one per line).",
     )
-    parser.add_argument(
-        "--msf-path",
-        default="",
-        help="Path to msfconsole binary (overrides PATH and defaults)",
+    msf.add_argument(
+        "--msf-path", default="",
+        help="Path to msfconsole binary (overrides PATH and defaults).",
     )
-    parser.add_argument(
-        "--ruby-exec",
-        action="store_true",
-        help="Execute msfconsole via 'ruby <msfconsole>'",
+    msf.add_argument(
+        "--ruby-exec", action="store_true",
+        help="Execute msfconsole via 'ruby <msfconsole>'.",
     )
-    parser.add_argument(
-        "--sudo",
-        action="store_true",
-        help="Prefix msfconsole invocations with 'sudo -n' (only needed if msfconsole requires root)",
+    msf.add_argument(
+        "--sudo", action="store_true",
+        help="Prefix Metasploit invocations with 'sudo -n'.",
     )
-    parser.add_argument(
-        "--workspace",
-        default="",
-        help="Metasploit workspace name (default: 'default')",
+    msf.add_argument(
+        "--workspace", default="",
+        help="Metasploit workspace name (default: 'default').",
     )
-    parser.add_argument(
-        "--lhost",
-        default="",
-        help="Local listener IP for reverse payloads if needed",
+    msf.add_argument(
+        "--lhost", default="",
+        help="Local listener IP, if needed.",
     )
-    parser.add_argument(
-        "--lport",
-        type=int,
-        default=4444,
-        help="Local listener port (default: 4444)",
+    msf.add_argument(
+        "--lport", type=int, default=4444,
+        help="Local listener port (default: 4444).",
     )
-    parser.add_argument(
-        "--max-candidates-per-service",
-        type=int,
-        default=5,
-        help="Maximum ranked candidates kept per open service (default: 5)",
+
+    matching = parser.add_argument_group("Matching")
+    matching.add_argument(
+        "--max-candidates-per-service", type=int, default=5,
+        help="Maximum ranked candidates retained per service (default: 5).",
     )
-    parser.add_argument(
-        "--min-score",
-        type=float,
-        default=1.0,
-        help="Minimum match score required to keep a candidate (default: 1.0)",
+    matching.add_argument(
+        "--min-score", type=float, default=1.0,
+        help="Minimum match score required to keep a candidate (default: 1.0).",
     )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Skip live MSF check/exploit execution and use fallback/recorded mode",
+
+    run = parser.add_argument_group("Run controls")
+    run.add_argument(
+        "--dry-run", action="store_true",
+        help="Skip live Metasploit checks and execution.",
     )
-    parser.add_argument(
-        "-y",
-        "--yes",
-        action="store_true",
-        help="Auto-approve authorized exploitation prompts",
+    run.add_argument(
+        "-y", "--yes", action="store_true",
+        help="Non-interactive authorization mode.",
     )
-    parser.add_argument(
-        "--report-dir",
-        default="",
-        help="Directory for session JSON reports",
+
+    output = parser.add_argument_group("Output and configuration")
+    output.add_argument(
+        "--report-dir", default="",
+        help="Directory for session JSON reports.",
     )
-    parser.add_argument(
-        "--config",
-        default=str(DEFAULT_CONFIG_PATH),
-        help="Path to JSON config file",
+    output.add_argument(
+        "--config", default=str(DEFAULT_CONFIG_PATH),
+        help="Path to JSON configuration file.",
     )
     return parser.parse_args(argv)
-
 
 def _load_modules(modules_file: str, msf_path: str, ruby_exec: bool) -> list[str]:  # noqa: ARG001
     if modules_file:

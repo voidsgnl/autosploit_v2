@@ -30,6 +30,19 @@ TARGETS_RE = re.compile(
     re.MULTILINE,
 )
 
+MODULE_TYPE_RE = re.compile(
+    r"\bclass\s+MetasploitModule\s*<\s*(?:Msf::)?Exploit::(Local|Remote)\b",
+    re.IGNORECASE,
+)
+PRIVILEGED_RE = re.compile(
+    r"""(?:^\s*Privileged\s*=\s*(true|false)\b|['"]Privileged['"]\s*=>\s*(true|false)\b)""",
+    re.MULTILINE | re.IGNORECASE,
+)
+SESSION_TYPES_RE = re.compile(
+    r"""(?:^\s*SessionTypes\s*=\s*\[([^\]]*)\]|['"]SessionTypes['"]\s*=>\s*\[([^\]]*)\])""",
+    re.MULTILINE,
+)
+
 def _module_roots(custom_roots: list[str] | None = None, msf_path: str = "") -> list[Path]:
     roots: list[Path] = []
     for raw in custom_roots or []:
@@ -96,11 +109,31 @@ def parse_module_source(source: str) -> dict[str, Any]:
             value.strip() for value in TARGET_NAME_RE.findall(target_decl) if value.strip()
         ))
 
+    module_type_match = MODULE_TYPE_RE.search(source or "")
+    module_type = module_type_match.group(1).lower() if module_type_match else ""
+    privileged_match = PRIVILEGED_RE.search(source or "")
+    privileged_value = None
+    if privileged_match:
+        raw_privileged = next(
+            (value for value in privileged_match.groups() if value is not None), ""
+        ).lower()
+        privileged_value = raw_privileged == "true"
+    session_match = SESSION_TYPES_RE.search(source or "")
+    session_decl = next(
+        (value for value in session_match.groups() if value is not None), ""
+    ) if session_match else ""
+    session_types = sorted({
+        value.lower() for value in QUOTED_RE.findall(session_decl)
+    })
+
     return {
         "cves": cves,
         "platforms": sorted(platforms),
         "architectures": architectures,
         "targets": target_names,
+        "module_type": module_type,
+        "privileged": privileged_value,
+        "session_types": session_types,
     }
 
 def discover_msf_module_metadata(

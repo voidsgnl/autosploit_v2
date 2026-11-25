@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -505,8 +507,21 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    return run_pipeline(args)
+    try:
+        args = parse_args(argv)
+        return run_pipeline(args)
+    except KeyboardInterrupt:
+        # Conventional shell status for SIGINT; context managers and subprocess
+        # cleanup run while the exception unwinds.
+        console.print("\\n[warn]Interrupted by user (Ctrl+C). Shutting down cleanly.[/warn]")
+        return 130
+    except Exception as exc:
+        console.print(f"\\n[err]AutoSploit stopped safely: {exc}[/err]")
+        if os.environ.get("AUTOSPLOIT_DEBUG", "").lower() in {"1", "true", "yes"}:
+            traceback.print_exc(file=sys.stderr)
+        else:
+            console.print("[dim]Set AUTOSPLOIT_DEBUG=1 to display the traceback.[/dim]")
+        return 1
 
 
 if __name__ == "__main__":

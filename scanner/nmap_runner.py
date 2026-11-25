@@ -180,6 +180,7 @@ class IterativeNmapScanner:
         self,
         target_ips: Iterable[str],
         on_progress: ProgressCallback | None = None,
+        ports: str | None = None,
     ) -> dict[str, HostTarget]:
         """Run Stage 1 discovery/grouping and Stage 2 scoped narrowing + follow-ups."""
         ips = [ip.strip() for ip in target_ips if ip and ip.strip()]
@@ -192,7 +193,19 @@ class IterativeNmapScanner:
 
         # Stage 1: Fast discovery & grouping
         emit(f"[1/4] Discovering live hosts & open ports across {len(ips)} target(s)...")
-        disc_xml = self._run_xml(ips, ["-F", "-T4", "--open"], on_progress=on_progress, stage="Host discovery")
+        discovery_args = ["-T4", "--open"]
+        if ports:
+            discovery_args.extend(["-p", ports])
+        else:
+            # Make the existing top-1000 default explicit. Nmap's -F is top 100.
+            discovery_args.extend(["--top-ports", "1000"])
+
+        disc_xml = self._run_xml(
+            ips,
+            discovery_args,
+            on_progress=on_progress,
+            stage="Host discovery",
+        )
         targets = parse_nmap_xml(disc_xml)
 
         for target in targets.values():

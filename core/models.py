@@ -76,6 +76,8 @@ class HostTarget:
     hostname: str = ""
     os_name: str = ""
     os_accuracy: int = 0
+    architecture: str = ""
+    architecture_accuracy: int = 0
     shodan_cves: list[str] = field(default_factory=list)
     shodan_tags: list[str] = field(default_factory=list)
     ports: dict[str, PortService] = field(default_factory=dict)  # key: "{port}/{protocol}"

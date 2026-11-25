@@ -365,7 +365,9 @@ def _infer_os_from_services(target: HostTarget) -> str:
     windows_hits = sum(1 for s in windows_signals if s in all_text)
     macos_hits = sum(1 for s in macos_signals if s in all_text)
 
-    if bsd_hits and bsd_hits >= max(linux_hits, windows_hits, macos_hits):
+    # BSD fingerprints often include OpenSSH/SSH, which are also counted as
+    # generic Linux signals. An explicit BSD product/OS marker takes priority.
+    if bsd_hits:
         return "bsd"
     if linux_hits > windows_hits and linux_hits > macos_hits:
         return "linux"

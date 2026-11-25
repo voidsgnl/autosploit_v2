@@ -11,21 +11,22 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 CVE_REFERENCE_RE = re.compile(
     r"""['"]CVE['"]\s*,\s*['"](\d{4}-\d{4,7})['"]""", re.IGNORECASE
 )
 PLATFORM_RE = re.compile(
-    r"^\s*Platform\s*=\s*(?:\[([^\]]*)\]|([^\n]+))",
+    r"""(?:^\s*Platform\s*=\s*(?:\[([^\]]*)\]|([^\n]+))|['"]?Platform['"]?\s*=>\s*(?:\[([^\]]*)\]|([^,\n]+)))""",
     re.MULTILINE,
 )
 QUOTED_RE = re.compile(r"""['"]([A-Za-z0-9_+-]+)['"]""")
 CONSTANT_RE = re.compile(r"\b(?:Msf::)?(?:Module::)?Platform::([A-Za-z0-9_]+)")
 ARCH_RE = re.compile(
-    r"^\s*Arch\s*=\s*(?:\[([^\]]*)\]|([^\n]+))", re.MULTILINE
+    r"""(?:^\s*Arch\s*=\s*(?:\[([^\]]*)\]|([^\n]+))|['"]?Arch['"]?\s*=>\s*(?:\[([^\]]*)\]|([^,\n]+)))""",
+    re.MULTILINE,
 )
 TARGETS_RE = re.compile(
-    r"^\s*Targets\s*=\s*\[([\s\S]{0,2048}?)\]", re.MULTILINE
+    r"""(?:^\s*Targets\s*=\s*\[([\s\S]{0,2048}?)\]|['"]?Targets['"]?\s*=>\s*\[([\s\S]{0,2048}?)\])""",
+    re.MULTILINE,
 )
 
 def _module_roots(custom_roots: list[str] | None = None, msf_path: str = "") -> list[Path]:
@@ -76,18 +77,18 @@ def parse_module_source(source: str) -> dict[str, Any]:
     platforms: set[str] = set()
     match = PLATFORM_RE.search(source or "")
     if match:
-        declaration = match.group(1) or match.group(2) or ""
+        declaration = next((value for value in match.groups() if value is not None), "")
         platforms.update(value.lower() for value in QUOTED_RE.findall(declaration))
         platforms.update(value.lower() for value in CONSTANT_RE.findall(declaration))
 
     arch_match = ARCH_RE.search(source or "")
-    arch_decl = (arch_match.group(1) or arch_match.group(2) or "") if arch_match else ""
+    arch_decl = next((value for value in arch_match.groups() if value is not None), "") if arch_match else ""
     architectures = sorted({value.lower() for value in QUOTED_RE.findall(arch_decl)})
     if not architectures and arch_decl:
         architectures = sorted({value.lower() for value in re.findall(r"\bARCH_([A-Za-z0-9_]+)", arch_decl)})
 
     targets_match = TARGETS_RE.search(source or "")
-    target_decl = targets_match.group(1) if targets_match else ""
+    target_decl = next((value for value in targets_match.groups() if value is not None), "") if targets_match else ""
     target_names = []
     if target_decl:
         target_names = list(dict.fromkeys(QUOTED_RE.findall(target_decl)))

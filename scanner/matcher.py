@@ -69,6 +69,15 @@ PLATFORM_PREFIX_BLOCKLIST: dict[str, tuple[str, ...]] = {
         "exploit/windows/",
         "exploit/linux/",
     ),
+    "bsd": (
+        "exploit/aix/",
+        "exploit/android/",
+        "exploit/apple_ios/",
+        "exploit/linux/",
+        "exploit/osx/",
+        "exploit/solaris/",
+        "exploit/windows/",
+    ),
 }
 
 # ── Database sub-type discrimination ─────────────────────────────────────────
@@ -300,11 +309,13 @@ def _detect_db_subtype(text: str) -> str:
 
 def _infer_host_os_key(target: HostTarget) -> str:
     os_text = f"{target.os_name} {' '.join(target.shodan_tags)}".lower()
+    if any(k in os_text for k in ("freebsd", "openbsd", "netbsd", "dragonfly")):
+        return "bsd"
     if any(
         k in os_text
         for k in (
             "linux", "ubuntu", "debian", "kali", "centos", "fedora",
-            "arch", "rhel", "alpine", "freebsd", "openbsd", "netbsd",
+            "arch", "rhel", "alpine",
         )
     ):
         return "linux"
@@ -320,6 +331,8 @@ def _infer_os_from_services(target: HostTarget) -> str:
     for svc in target.ports.values():
         for cpe in svc.cpe:
             cpe_l = cpe.lower()
+            if any(token in cpe_l for token in (":o:freebsd:", ":o:openbsd:", ":o:netbsd:", ":o:dragonfly:")):
+                return "bsd"
             if ":o:linux:" in cpe_l or ":o:canonical:" in cpe_l or ":o:debian:" in cpe_l:
                 return "linux"
             if ":o:microsoft:windows" in cpe_l:
@@ -327,12 +340,13 @@ def _infer_os_from_services(target: HostTarget) -> str:
             if ":o:apple:mac_os" in cpe_l or ":o:apple:macos" in cpe_l:
                 return "osx"
 
+    bsd_signals = ("freebsd", "openbsd", "netbsd", "dragonfly")
     linux_signals = (
         "dropbear", "openssh", "ubuntu", "debian", "centos", "fedora",
         "rhel", "alpine", "arch", "kali", "linux", "unix",
-        "freebsd", "openbsd", "netbsd", "synology", "qnap",
-        "vsftpd", "proftpd", "postfix", "exim", "dovecot",
-        "apache/", "apache httpd", "nginx/", "mysql", "postgresql", "ssh",
+        "synology", "qnap", "vsftpd", "proftpd", "postfix", "exim",
+        "dovecot", "apache/", "apache httpd", "nginx/", "mysql",
+        "postgresql", "ssh",
     )
     windows_signals = (
         "microsoft", "iis", "windows", "ms sql", "mssql", "sql server",
@@ -346,10 +360,13 @@ def _infer_os_from_services(target: HostTarget) -> str:
         for svc in target.ports.values()
     ).lower()
 
+    bsd_hits = sum(1 for s in bsd_signals if s in all_text)
     linux_hits = sum(1 for s in linux_signals if s in all_text)
     windows_hits = sum(1 for s in windows_signals if s in all_text)
     macos_hits = sum(1 for s in macos_signals if s in all_text)
 
+    if bsd_hits and bsd_hits >= max(linux_hits, windows_hits, macos_hits):
+        return "bsd"
     if linux_hits > windows_hits and linux_hits > macos_hits:
         return "linux"
     if windows_hits > linux_hits and windows_hits > macos_hits:
@@ -504,12 +521,13 @@ class StrictCandidateMatcher:
             declared_platforms = {str(p).lower() for p in mod_meta.get("platforms", [])}
             known_platforms = {
                 "linux": {"linux", "unix"},
+                "bsd": {"bsd", "freebsd", "openbsd", "netbsd"},
                 "windows": {"windows", "win", "win32", "win64"},
                 "osx": {"osx", "macos", "darwin"},
             }
             recognized = declared_platforms & {
-                "linux", "unix", "bsd", "windows", "win", "win32", "win64",
-                "osx", "macos", "darwin",
+                "linux", "unix", "bsd", "freebsd", "openbsd", "netbsd",
+                "windows", "win", "win32", "win64", "osx", "macos", "darwin",
             }
             compatible = known_platforms.get(os_key, set())
             if compatible and recognized and not (declared_platforms & compatible):

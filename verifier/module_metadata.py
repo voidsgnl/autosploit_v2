@@ -65,7 +65,25 @@ def parse_module_source(source: str) -> dict[str, Any]:
         declaration = match.group(1) or match.group(2) or ""
         platforms.update(value.lower() for value in QUOTED_RE.findall(declaration))
         platforms.update(value.lower() for value in CONSTANT_RE.findall(declaration))
-    return {"cves": cves, "platforms": sorted(platforms)}
+
+    arch_match = ARCH_RE.search(source or "")
+    arch_decl = (arch_match.group(1) or arch_match.group(2) or "") if arch_match else ""
+    architectures = sorted({value.lower() for value in QUOTED_RE.findall(arch_decl)})
+    if not architectures and arch_decl:
+        architectures = sorted({value.lower() for value in re.findall(r"\\bARCH_([A-Za-z0-9_]+)", arch_decl)})
+
+    targets_match = TARGETS_RE.search(source or "")
+    target_decl = targets_match.group(1) if targets_match else ""
+    target_names = []
+    if target_decl:
+        target_names = list(dict.fromkeys(QUOTED_RE.findall(target_decl)))
+
+    return {
+        "cves": cves,
+        "platforms": sorted(platforms),
+        "architectures": architectures,
+        "targets": target_names,
+    }
 
 def discover_msf_module_metadata(
     module_paths: list[str],

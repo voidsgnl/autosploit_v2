@@ -119,6 +119,7 @@ class CandidateModule:
     prerequisites: list[str] = field(default_factory=list)
     module_options: dict[str, str] = field(default_factory=dict)
     supports_check: bool = False
+    check_support: str = "unknown"  # supported when explicitly declared; otherwise unknown
 
 
 @dataclass

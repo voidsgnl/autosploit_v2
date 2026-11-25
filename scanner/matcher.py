@@ -281,7 +281,9 @@ def _multi_token_hit(match_tokens: set[str], mod_lower: str) -> int:
 def _extract_clue_tokens(target: HostTarget, svc: PortService) -> set[str]:
     """Extract normalized tokens from port/host clues and NSE script outputs."""
     tokens: set[str] = set()
-    for clue in list(svc.clues) + list(target.clues):
+    # Only port-level clues are safe for this service. Host-level clues are
+    # excluded to prevent evidence from one service contaminating another.
+    for clue in svc.clues:
         if clue.kind not in CLUE_TOKEN_KINDS or not clue.value:
             continue
         for tok in re.split(r"[^a-z0-9]+", str(clue.value).lower()):
@@ -340,11 +342,11 @@ class StrictCandidateMatcher:
             return []
 
         nvd_map = nvd_by_cve or {}
+        # Host-wide CVEs are not assigned to every port. Only use CVEs
+        # explicitly associated with this service.
         svc_cves = set(
             [c.upper() for c in svc.nse_cves]
-            + [c.upper() for c in target.shodan_cves]
             + [cl.value.upper() for cl in svc.clues if cl.kind == "cve"]
-            + [cl.value.upper() for cl in target.clues if cl.kind == "cve"]
         )
         product_raw = (svc.product or "").strip()
         service_raw = (svc.service_name or "").strip()
@@ -412,10 +414,10 @@ class StrictCandidateMatcher:
                 svc_product_matches_cve = (all_tokens and (all_tokens & nvd_cpe_tokens)) or (
                     len(product_norm) >= 4 and product_norm in desc_lower
                 )
+                # Family-level similarity cannot associate a CVE with a module.
                 mod_references_cve_product = bool(
-                    nvd_cpe_tokens and any(tok in mod_lower for tok in nvd_cpe_tokens)
-                ) or bool(
-                    family_tokens and any(_token_in_mod(tok, mod_lower) for tok in family_tokens)
+                    nvd_cpe_tokens
+                    and any(_token_in_mod(tok, mod_lower) for tok in nvd_cpe_tokens)
                 )
                 if svc_product_matches_cve and mod_references_cve_product:
                     matched_cves.append(cve)
@@ -445,7 +447,7 @@ class StrictCandidateMatcher:
                     continue
                 if is_generic and not matched_cves and not clue_hit and token_hit_count < 2:
                     continue
-            elif not matched_cves and not product_hit and not clue_hit and not family_hit:
+            elif not matched_cves and not product_hit and not clue_hit:
                 continue
 
             # 7. Scoring
@@ -534,45 +536,9 @@ class StrictCandidateMatcher:
 
         candidates.sort(key=lambda c: (-c.score, c.module))
         strict = candidates[: self.max_candidates_per_port]
-        if strict or not family_tokens:
-            return strict
-
-        # Fallback pass: surface family-aligned non-exclusive modules at score 25.0
-        fallback: list[CandidateModule] = []
-        for raw_mod in modules:
-            mod = str(raw_mod or "").strip()
-            if not mod:
-                continue
-            mod_lower = mod.lower()
-            if blocked_prefixes and any(mod_lower.startswith(p) for p in blocked_prefixes):
-                continue
-            if _is_non_web_http_module(svc, mod_lower):
-                continue
-            if {t for t in PRODUCT_EXCLUSIVE_TOKENS if t in mod_lower}:
-                continue
-            if not any(_token_in_mod(tok, mod_lower) for tok in family_tokens):
-                continue
-
-            fallback.append(
-                CandidateModule(
-                    module=mod,
-                    target_ip=target.ip,
-                    port=svc.port,
-                    protocol=svc.protocol,
-                    score=25.0,
-                    matched_cves=[],
-                    matched_cpes=[],
-                    matched_product=svc.product or svc.service_name,
-                    matched_version=svc.version,
-                    reasons=[
-                        f"Fallback: no product-specific match for '{svc.product or svc.service_name}'; "
-                        f"service family '{svc.family.value}' aligned"
-                    ],
-                )
-            )
-
-        fallback.sort(key=lambda c: c.module)
-        return fallback[: self.max_candidates_per_port]
+        # Family labels categorize services; they are not evidence of a
+        # module being compatible with a specific product or vulnerability.
+        return strict
 
     def match_targets(
         self,

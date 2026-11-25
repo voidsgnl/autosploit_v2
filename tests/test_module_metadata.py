@@ -46,7 +46,7 @@ update_info(info,
             module_file = Path(temp_dir) / "linux" / "local_test.rb"
             module_file.parent.mkdir(parents=True)
             module_file.write_text(
-                "Platform = ['linux']\\nReferences = [['CVE', '2023-12345']]\\n",
+                "Platform = ['linux']\nReferences = [['CVE', '2023-12345']]\n",
                 encoding="utf-8",
             )
             metadata = discover_msf_module_metadata(

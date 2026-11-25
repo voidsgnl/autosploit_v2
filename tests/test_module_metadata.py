@@ -24,6 +24,18 @@ end
         self.assertEqual(parsed["architectures"], ["x64", "x86"])
         self.assertEqual(parsed["targets"], ["Windows XP"])
         self.assertEqual(parsed["cves"], ["CVE-2024-12345"])
+        hash_style = parse_module_source("""
+update_info(info,
+  'Platform' => Msf::Module::Platform::Win,
+  'Arch' => ARCH_X64,
+  'Targets' => [ ['Windows Server', {}] ],
+  'References' => [ ['CVE', '2022-12345'] ]
+)
+""")
+        self.assertEqual(hash_style["platforms"], ["win"])
+        self.assertEqual(hash_style["architectures"], ["x64"])
+        self.assertEqual(hash_style["targets"], ["Windows Server"])
+        self.assertEqual(hash_style["cves"], ["CVE-2022-12345"])
         incidental = parse_module_source("# CVE-2020-99999 is only mentioned in a comment")
         self.assertEqual(incidental["cves"], [])
 

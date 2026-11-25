@@ -99,6 +99,7 @@ end
         )
         self.assertEqual([candidate.module for candidate in ranked], [module])
         self.assertIn("CVE-2024-12345", ranked[0].matched_cves)
+        self.assertEqual(ranked[0].module_type, "local")
         self.assertIn("Local exploit: requires an existing session", ranked[0].prerequisites)
         self.assertIn("Requires elevated privileges", ranked[0].prerequisites)
         self.assertIn("Required session type(s): meterpreter", ranked[0].prerequisites)

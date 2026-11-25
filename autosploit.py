@@ -33,6 +33,7 @@ from ui.progress import (
     stage4_verification,
 )
 from verifier.msf_runner import MetasploitRunner, discover_msf_modules
+from verifier.module_metadata import discover_msf_module_metadata
 
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "config" / "defaults.json"
@@ -405,6 +406,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     # ── Stage 3: Candidate matching & ranking ────────────────────────────────
     modules = _load_modules(args.modules_file, msf_path=msf_path, ruby_exec=ruby_exec)
+    module_metadata = discover_msf_module_metadata(modules, msf_path=msf_path)
     matcher = StrictCandidateMatcher(max_candidates_per_port=args.max_candidates_per_service)
     all_services = [
         (host, svc)
@@ -416,7 +418,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     with stage3_matching(len(all_services)) as (prog, task):
         for host, svc in all_services:
             prog.update(task, detail=f"{host.ip}:{svc.port} — {len(modules)} modules")
-            matched = matcher.match_port(host, svc, modules)
+            matched = matcher.match_port(host, svc, modules, module_metadata=module_metadata)
             candidates.extend(matched)
             prog.advance(task)
         prog.update(task, detail=f"{len(candidates)} candidate(s) found")

@@ -239,6 +239,69 @@ class MatcherTests(unittest.TestCase):
         )
         self.assertEqual([candidate.module for candidate in ranked], [bsd_module])
 
+    def test_confident_host_architecture_filters_incompatible_module(self) -> None:
+        target = HostTarget(
+            ip="192.0.2.82",
+            architecture="x86_64",
+            architecture_accuracy=95,
+        )
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.family = ServiceFamily.WEB
+        x86_module = "exploit/multi/http/apache_example_x86"
+        x64_module = "exploit/multi/http/apache_example_x64"
+
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            [x86_module, x64_module],
+            module_metadata={
+                x86_module: {"architectures": ["x86"]},
+                x64_module: {"architectures": ["x64"]},
+            },
+        )
+        self.assertEqual([candidate.module for candidate in ranked], [x64_module])
+
+    def test_low_confidence_architecture_does_not_filter_modules(self) -> None:
+        target = HostTarget(
+            ip="192.0.2.83",
+            architecture="x86",
+            architecture_accuracy=65,
+        )
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.family = ServiceFamily.WEB
+        x86_module = "exploit/multi/http/apache_example_x86"
+        x64_module = "exploit/multi/http/apache_example_x64"
+
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            [x86_module, x64_module],
+            module_metadata={
+                x86_module: {"architectures": ["x86"]},
+                x64_module: {"architectures": ["x64"]},
+            },
+        )
+        self.assertEqual({candidate.module for candidate in ranked}, {x86_module, x64_module})
+
+    def test_missing_module_architecture_metadata_is_not_a_mismatch(self) -> None:
+        target = HostTarget(
+            ip="192.0.2.84",
+            architecture="x86_64",
+            architecture_accuracy=95,
+        )
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.family = ServiceFamily.WEB
+        module = "exploit/multi/http/apache_dynamic_arch"
+
+        ranked = self.matcher.match_port(target, svc, [module])
+        self.assertEqual([candidate.module for candidate in ranked], [module])
+
     def test_family_similarity_alone_does_not_create_candidates(self) -> None:
         target = HostTarget(ip="192.0.2.10")
         svc = target.get_or_create_port(80, "tcp")

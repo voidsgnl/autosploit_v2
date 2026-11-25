@@ -18,6 +18,12 @@ PLATFORM_RE = re.compile(
 )
 QUOTED_RE = re.compile(r"""['"]([A-Za-z0-9_+-]+)['"]""")
 CONSTANT_RE = re.compile(r"\b(?:Msf::)?(?:Module::)?Platform::([A-Za-z0-9_]+)")
+ARCH_RE = re.compile(
+    r"^\s*Arch\s*=\s*(?:\[([^\]]*)\]|([^\n]+))", re.MULTILINE
+)
+TARGETS_RE = re.compile(
+    r"^\s*Targets\s*=\s*\[([\s\S]{0,2048}?)\]", re.MULTILINE
+)
 
 def _module_roots(custom_roots: list[str] | None = None, msf_path: str = "") -> list[Path]:
     roots: list[Path] = []
@@ -70,7 +76,7 @@ def parse_module_source(source: str) -> dict[str, Any]:
     arch_decl = (arch_match.group(1) or arch_match.group(2) or "") if arch_match else ""
     architectures = sorted({value.lower() for value in QUOTED_RE.findall(arch_decl)})
     if not architectures and arch_decl:
-        architectures = sorted({value.lower() for value in re.findall(r"\\bARCH_([A-Za-z0-9_]+)", arch_decl)})
+        architectures = sorted({value.lower() for value in re.findall(r"\bARCH_([A-Za-z0-9_]+)", arch_decl)})
 
     targets_match = TARGETS_RE.search(source or "")
     target_decl = targets_match.group(1) if targets_match else ""

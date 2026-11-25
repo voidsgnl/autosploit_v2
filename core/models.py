@@ -111,6 +111,7 @@ class CandidateModule:
     matched_cpes: list[str] = field(default_factory=list)
     matched_product: str = ""
     matched_version: str = ""
+    version_status: str = "unknown"  # affected, outside_range, or unknown
     reasons: list[str] = field(default_factory=list)
     prerequisites: list[str] = field(default_factory=list)
     module_options: dict[str, str] = field(default_factory=dict)

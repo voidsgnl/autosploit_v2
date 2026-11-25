@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+CVE_REFERENCE_RE = re.compile(
+    r"""['"]CVE['"]\s*,\s*['"](\d{4}-\d{4,7})['"]""", re.IGNORECASE
+)
 PLATFORM_RE = re.compile(
     r"^\s*Platform\s*=\s*(?:\[([^\]]*)\]|([^\n]+))",
     re.MULTILINE,

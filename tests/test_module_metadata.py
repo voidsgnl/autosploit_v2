@@ -24,6 +24,8 @@ end
         self.assertEqual(parsed["architectures"], ["x64", "x86"])
         self.assertEqual(parsed["targets"], ["Windows XP"])
         self.assertEqual(parsed["cves"], ["CVE-2024-12345"])
+        incidental = parse_module_source("# CVE-2020-99999 is only mentioned in a comment")
+        self.assertEqual(incidental["cves"], [])
 
     def test_metadata_cve_reference_can_support_service_cve_match(self) -> None:
         target = HostTarget(ip="192.0.2.20")

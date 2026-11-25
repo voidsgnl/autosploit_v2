@@ -164,6 +164,14 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
         return None
 
 
+def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
+    """Compare numeric versions while treating missing trailing components as zero."""
+    width = max(len(left), len(right))
+    lhs = left + (0,) * (width - len(left))
+    rhs = right + (0,) * (width - len(right))
+    return (lhs > rhs) - (lhs < rhs)
+
+
 def _cpe23_identity(cpe: str) -> tuple[str, str, str] | None:
     """Return CPE part/vendor/product for 2.2 URI or 2.3 formatted identifiers."""
     parts = (cpe or "").strip().split(":")
@@ -212,7 +220,7 @@ def _version_in_nvd_ranges(
         if not service_ids or identity not in service_ids:
             continue
         cpe_version = _parse_version_tuple(_cpe_version(str(cpe)))
-        if cpe_version and obs == cpe_version:
+        if cpe_version and _compare_versions(obs, cpe_version) == 0:
             return True
 
     for bounds in ranges:
@@ -233,13 +241,13 @@ def _version_in_nvd_ranges(
         end_inc = _parse_version_tuple(str(bounds.get("versionEndIncluding") or ""))
         end_exc = _parse_version_tuple(str(bounds.get("versionEndExcluding") or ""))
 
-        if start_inc and obs < start_inc:
+        if start_inc and _compare_versions(obs, start_inc) < 0:
             continue
-        if start_exc and obs <= start_exc:
+        if start_exc and _compare_versions(obs, start_exc) <= 0:
             continue
-        if end_inc and obs > end_inc:
+        if end_inc and _compare_versions(obs, end_inc) > 0:
             continue
-        if end_exc and obs >= end_exc:
+        if end_exc and _compare_versions(obs, end_exc) >= 0:
             continue
         if any((start_inc, start_exc, end_inc, end_exc)):
             return True

@@ -154,11 +154,26 @@ class IterativeNmapScanner:
             check=False,
         )
 
-    def _run_xml(self, target_ips: list[str], extra_args: list[str]) -> str:
+    def _run_xml(
+        self,
+        target_ips: list[str],
+        extra_args: list[str],
+        on_progress: ProgressCallback | None = None,
+        stage: str = "Nmap scan",
+    ) -> str:
+        """Run one Nmap pass; report timeouts without aborting the overall pipeline."""
         if not target_ips:
             return ""
         cmd = [self.nmap_path, *extra_args, "-oX", "-", *target_ips]
-        proc = self._runner(cmd, self.timeout)
+        try:
+            proc = self._runner(cmd, self.timeout)
+        except subprocess.TimeoutExpired:
+            if on_progress:
+                on_progress(
+                    f"[!] {stage} timed out after {self.timeout}s; "
+                    "this pass is incomplete and its results are not used."
+                )
+            return ""
         return proc.stdout or ""
 
     def run_pipeline(
@@ -177,7 +192,7 @@ class IterativeNmapScanner:
 
         # Stage 1: Fast discovery & grouping
         emit(f"[1/4] Discovering live hosts & open ports across {len(ips)} target(s)...")
-        disc_xml = self._run_xml(ips, ["-F", "-T4", "--open"])
+        disc_xml = self._run_xml(ips, ["-F", "-T4", "--open"], on_progress=on_progress, stage="Host discovery")
         targets = parse_nmap_xml(disc_xml)
 
         for target in targets.values():
@@ -215,6 +230,8 @@ class IterativeNmapScanner:
                     ",".join(SAFE_SERVICE_SCRIPTS),
                     "--open",
                 ],
+                on_progress=on_progress,
+                stage=f"Service/OS scan for {ip}",
             )
             parse_nmap_xml(narrow_xml, existing_targets=targets)
 
@@ -241,6 +258,8 @@ class IterativeNmapScanner:
                         ",".join(follow_scripts),
                         "--open",
                     ],
+                    on_progress=on_progress,
+                    stage=f"Clue follow-up {ip}:{svc.port}",
                 )
                 parse_nmap_xml(fup_xml, existing_targets=targets)
                 refreshed_svc = target.get_or_create_port(svc.port, svc.protocol)

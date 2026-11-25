@@ -38,6 +38,7 @@ PRIVILEGED_RE = re.compile(
     r"""(?:^\s*Privileged\s*=\s*(true|false)\b|['"]Privileged['"]\s*=>\s*(true|false)\b)""",
     re.MULTILINE | re.IGNORECASE,
 )
+CHECK_METHOD_RE = re.compile(r"^\s*def\s+check(?:\s|\(|$)", re.MULTILINE)
 SESSION_TYPES_RE = re.compile(
     r"""(?:^\s*SessionTypes\s*=\s*\[([^\]]*)\]|['"]SessionTypes['"]\s*=>\s*\[([^\]]*)\])""",
     re.MULTILINE,
@@ -125,6 +126,9 @@ def parse_module_source(source: str) -> dict[str, Any]:
     session_types = sorted({
         value.lower() for value in QUOTED_RE.findall(session_decl)
     })
+    # Only an explicit method definition is positive static evidence. Absence
+    # is unknown because a usable check may be inherited from a parent class.
+    check_support = "supported" if CHECK_METHOD_RE.search(source or "") else "unknown"
 
     return {
         "cves": cves,
@@ -134,6 +138,7 @@ def parse_module_source(source: str) -> dict[str, Any]:
         "module_type": module_type,
         "privileged": privileged_value,
         "session_types": session_types,
+        "check_support": check_support,
     }
 
 def discover_msf_module_metadata(

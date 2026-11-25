@@ -697,6 +697,9 @@ class StrictCandidateMatcher:
 
             prerequisites: list[str] = []
             module_type = str(mod_meta.get("module_type") or "").lower()
+            check_support = str(mod_meta.get("check_support") or "unknown").lower()
+            if check_support not in {"supported", "unsupported", "unknown"}:
+                check_support = "unknown"
             if module_type == "local":
                 prerequisites.append("Local exploit: requires an existing session")
             if mod_meta.get("privileged") is True:
@@ -724,6 +727,8 @@ class StrictCandidateMatcher:
                     matched_version=version_matched,
                     version_status=version_status,
                     module_type=module_type or "unknown",
+                    supports_check=check_support == "supported",
+                    check_support=check_support,
                     reasons=reasons,
                     prerequisites=prerequisites,
                 )

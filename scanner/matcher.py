@@ -695,6 +695,24 @@ class StrictCandidateMatcher:
             if score < 20.0:
                 continue
 
+            prerequisites: list[str] = []
+            module_type = str(mod_meta.get("module_type") or "").lower()
+            if module_type == "local":
+                prerequisites.append("Local exploit: requires an existing session")
+            elif module_type == "remote":
+                prerequisites.append("Remote exploit module")
+            if mod_meta.get("privileged") is True:
+                prerequisites.append("Requires elevated privileges")
+            session_types = sorted({
+                str(value).strip().lower()
+                for value in mod_meta.get("session_types", [])
+                if str(value).strip()
+            })
+            if session_types:
+                prerequisites.append(
+                    "Required session type(s): " + ", ".join(session_types)
+                )
+
             candidates.append(
                 CandidateModule(
                     module=mod,
@@ -708,6 +726,7 @@ class StrictCandidateMatcher:
                     matched_version=version_matched,
                     version_status=version_status,
                     reasons=reasons,
+                    prerequisites=prerequisites,
                 )
             )
 

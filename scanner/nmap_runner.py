@@ -44,7 +44,10 @@ def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None
     if not xml_text or not xml_text.strip():
         return targets
 
-    root = ElementTree.fromstring(xml_text)
+    try:
+        root = ElementTree.fromstring(xml_text)
+    except ElementTree.ParseError:
+        raise
     for host_el in root.findall("host"):
         status_el = host_el.find("status")
         if status_el is not None and status_el.get("state") == "down":
@@ -174,7 +177,32 @@ class IterativeNmapScanner:
                     "this pass is incomplete and its results are not used."
                 )
             return ""
+        except (OSError, subprocess.SubprocessError) as exc:
+            if on_progress:
+                on_progress(f"[!] {stage} could not run: {exc}. Skipping this pass.")
+            return ""
+
+        if proc.returncode != 0 and on_progress:
+            detail = (proc.stderr or "").strip().splitlines()
+            reason = detail[-1] if detail else f"exit status {proc.returncode}"
+            on_progress(f"[!] {stage} returned {proc.returncode}: {reason}")
+
         return proc.stdout or ""
+
+    @staticmethod
+    def _parse_pass(
+        xml_text: str,
+        existing_targets: dict[str, HostTarget] | None = None,
+        on_progress: ProgressCallback | None = None,
+        stage: str = "Nmap scan",
+    ) -> dict[str, HostTarget]:
+        """Parse one pass without allowing malformed/incomplete XML to abort the run."""
+        try:
+            return parse_nmap_xml(xml_text, existing_targets=existing_targets)
+        except ElementTree.ParseError as exc:
+            if on_progress:
+                on_progress(f"[!] {stage} returned invalid or incomplete XML ({exc}); skipping its results.")
+            return existing_targets if existing_targets is not None else {}
 
     def run_pipeline(
         self,
@@ -206,7 +234,7 @@ class IterativeNmapScanner:
             on_progress=on_progress,
             stage="Host discovery",
         )
-        targets = parse_nmap_xml(disc_xml)
+        targets = self._parse_pass(disc_xml, on_progress=on_progress, stage="Host discovery")
 
         for target in targets.values():
             for svc in target.ports.values():
@@ -246,7 +274,7 @@ class IterativeNmapScanner:
                 on_progress=on_progress,
                 stage=f"Service/OS scan for {ip}",
             )
-            parse_nmap_xml(narrow_xml, existing_targets=targets)
+            self._parse_pass(narrow_xml, existing_targets=targets, on_progress=on_progress, stage=f"Service/OS scan for {ip}")
 
             for svc in target.ports.values():
                 if svc.state == "open":
@@ -274,7 +302,7 @@ class IterativeNmapScanner:
                     on_progress=on_progress,
                     stage=f"Clue follow-up {ip}:{svc.port}",
                 )
-                parse_nmap_xml(fup_xml, existing_targets=targets)
+                self._parse_pass(fup_xml, existing_targets=targets, on_progress=on_progress, stage=f"Clue follow-up {ip}:{svc.port}")
                 refreshed_svc = target.get_or_create_port(svc.port, svc.protocol)
                 refreshed_svc.follow_up_ran = True
                 self.clue_engine.ingest_port_service(target, refreshed_svc, source="followup")

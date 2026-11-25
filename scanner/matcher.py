@@ -699,8 +699,6 @@ class StrictCandidateMatcher:
             module_type = str(mod_meta.get("module_type") or "").lower()
             if module_type == "local":
                 prerequisites.append("Local exploit: requires an existing session")
-            elif module_type == "remote":
-                prerequisites.append("Remote exploit module")
             if mod_meta.get("privileged") is True:
                 prerequisites.append("Requires elevated privileges")
             session_types = sorted({
@@ -725,6 +723,7 @@ class StrictCandidateMatcher:
                     matched_product=svc.product or svc.service_name,
                     matched_version=version_matched,
                     version_status=version_status,
+                    module_type=module_type or "unknown",
                     reasons=reasons,
                     prerequisites=prerequisites,
                 )

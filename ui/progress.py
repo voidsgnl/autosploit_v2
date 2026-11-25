@@ -230,6 +230,7 @@ def print_candidates_table(candidates: list) -> None:  # type: ignore[type-arg]
     table.add_column("Module", style="bright_white")
     table.add_column("CVEs", style="cve")
     table.add_column("Version", style="dim white", no_wrap=True)
+    table.add_column("Type", style="cyan", no_wrap=True)
     table.add_column("Prerequisites", style="yellow")
 
     for cand in candidates:
@@ -248,8 +249,9 @@ def print_candidates_table(candidates: list) -> None:  # type: ignore[type-arg]
             "outside_range": "outside range",
             "unknown": "unconfirmed",
         }.get(version_status, "unconfirmed")
+        module_type = getattr(cand, "module_type", "unknown") or "unknown"
         prerequisites = "; ".join(getattr(cand, "prerequisites", []) or []) or "-"
-        table.add_row(score_text, target_str, cand.module, cves, version_label, prerequisites)
+        table.add_row(score_text, target_str, cand.module, cves, version_label, module_type, prerequisites)
 
     console.print(table)
 

@@ -6,10 +6,50 @@ import subprocess
 import unittest
 
 from autosploit import parse_args, validate_port_spec
-from scanner.nmap_runner import IterativeNmapScanner
+from scanner.nmap_runner import IterativeNmapScanner, parse_nmap_xml
 
 
 EMPTY_NMAP_XML = '<?xml version="1.0"?><nmaprun></nmaprun>'
+
+
+class NmapArchitectureTests(unittest.TestCase):
+    def test_parses_os_class_architecture_and_confidence(self) -> None:
+        xml = """<?xml version="1.0"?>
+<nmaprun>
+  <host>
+    <status state="up"/>
+    <address addr="192.0.2.90" addrtype="ipv4"/>
+    <os>
+      <osmatch name="Linux 5.x" accuracy="97">
+        <osclass type="general purpose" vendor="Linux" osfamily="Linux"
+                 osgen="5.X" accuracy="94" arch="x86_64"/>
+      </osmatch>
+    </os>
+    <ports/>
+  </host>
+</nmaprun>"""
+        target = parse_nmap_xml(xml)["192.0.2.90"]
+        self.assertEqual(target.architecture, "x86_64")
+        self.assertEqual(target.architecture_accuracy, 94)
+
+    def test_weak_architecture_evidence_is_retained_but_not_upgraded(self) -> None:
+        xml = """<?xml version="1.0"?>
+<nmaprun>
+  <host>
+    <status state="up"/>
+    <address addr="192.0.2.91" addrtype="ipv4"/>
+    <os>
+      <osmatch name="Linux" accuracy="80">
+        <osclass type="general purpose" vendor="Linux" osfamily="Linux"
+                 accuracy="55" arch="x86"/>
+      </osmatch>
+    </os>
+    <ports/>
+  </host>
+</nmaprun>"""
+        target = parse_nmap_xml(xml)["192.0.2.91"]
+        self.assertEqual(target.architecture, "x86")
+        self.assertEqual(target.architecture_accuracy, 55)
 
 
 class PortArgumentTests(unittest.TestCase):

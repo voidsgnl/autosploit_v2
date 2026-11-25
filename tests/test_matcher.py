@@ -18,6 +18,7 @@ class MatcherTests(unittest.TestCase):
         svc.service_name = "http"
         svc.product = "Apache httpd"
         svc.version = "2.4.49"
+        svc.cpe = ["cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"]
         svc.family = ServiceFamily.WEB
         svc.nse_cves = ["CVE-2021-41773"]
 
@@ -44,6 +45,75 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual([c.module for c in ranked], ["exploit/multi/http/apache_normalize_path_rce"])
         self.assertIn("CVE-2021-41773", ranked[0].matched_cves)
         self.assertGreaterEqual(ranked[0].score, 65.0)
+        self.assertEqual(ranked[0].version_status, "affected")
+        self.assertEqual(ranked[0].matched_version, "2.4.49")
+
+    def test_version_outside_matching_nvd_range_is_not_marked_affected(self) -> None:
+        target = HostTarget(ip="192.0.2.31")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.cpe = ["cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"]
+        svc.family = ServiceFamily.WEB
+        svc.nse_cves = ["CVE-2024-12345"]
+        nvd = {
+            "CVE-2024-12345": {
+                "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+                "version_ranges": [{
+                    "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                    "versionStartIncluding": "2.4.50",
+                }],
+            }
+        }
+        ranked = self.matcher.match_port(
+            target, svc, ["exploit/multi/http/apache_generic"], nvd_by_cve=nvd
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0].version_status, "outside_range")
+        self.assertEqual(ranked[0].matched_version, "")
+
+    def test_version_range_requires_matching_service_cpe_identity(self) -> None:
+        target = HostTarget(ip="192.0.2.32")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.cpe = ["cpe:2.3:a:nginx:nginx:2.4.49:*:*:*:*:*:*:*"]
+        svc.family = ServiceFamily.WEB
+        svc.nse_cves = ["CVE-2024-12345"]
+        nvd = {
+            "CVE-2024-12345": {
+                "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+                "version_ranges": [{
+                    "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                    "versionStartIncluding": "2.4.0",
+                }],
+            }
+        }
+        ranked = self.matcher.match_port(
+            target, svc, ["exploit/multi/http/apache_generic"], nvd_by_cve=nvd
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0].version_status, "unknown")
+        self.assertEqual(ranked[0].matched_version, "")
+
+    def test_module_path_version_is_not_version_compatibility_evidence(self) -> None:
+        target = HostTarget(ip="192.0.2.33")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.family = ServiceFamily.WEB
+        svc.nse_cves = ["CVE-2024-12345"]
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            ["exploit/multi/http/apache_2_4_49_generic"],
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0].version_status, "unknown")
+        self.assertEqual(ranked[0].matched_version, "")
 
     def test_filters_out_completely_unrelated_modules(self) -> None:
         target = HostTarget(ip="192.168.1.51")

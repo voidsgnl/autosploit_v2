@@ -1,0 +1,29 @@
+# Byte-compiled / cache / distribution artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.coverage
+
+# Virtual environment & local secrets
+.venv/
+venv/
+env/
+.env
+*.local
+
+# Generated session reports & logs
+reports/
+*.log
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

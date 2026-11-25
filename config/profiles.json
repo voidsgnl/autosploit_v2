@@ -1,0 +1,17 @@
+{
+  "discovery_args": ["-F", "-T4", "--open"],
+  "service_scripts": [
+    "banner",
+    "http-title",
+    "http-headers",
+    "ssl-cert",
+    "ssh-hostkey",
+    "ftp-syst"
+  ],
+  "follow_up_map": {
+    "web": ["http-methods", "http-enum"],
+    "smb": ["smb-os-discovery", "smb-protocols"],
+    "ssh": ["ssh2-enum-algos"],
+    "ftp": ["ftp-anon"]
+  }
+}

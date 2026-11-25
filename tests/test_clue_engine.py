@@ -1,0 +1,56 @@
+"""Unit tests for ClueEngine clue extraction, family classification, and follow-ups."""
+
+from __future__ import annotations
+
+import unittest
+
+from core.models import HostTarget, PortService, ServiceFamily
+from scanner.clue_engine import ClueEngine, classify_service_family, extract_cves_from_text
+
+
+class ClueEngineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.engine = ClueEngine()
+
+    def test_classify_service_family(self) -> None:
+        self.assertEqual(classify_service_family(80, "tcp", "http", "Apache httpd"), ServiceFamily.WEB)
+        self.assertEqual(classify_service_family(22, "tcp", "ssh", "OpenSSH"), ServiceFamily.SSH)
+        self.assertEqual(classify_service_family(445, "tcp", "microsoft-ds", "Samba"), ServiceFamily.SMB)
+        self.assertEqual(classify_service_family(3306, "tcp", "mysql", "MySQL"), ServiceFamily.DATABASE)
+        self.assertEqual(classify_service_family(21, "tcp", "ftp", "vsftpd"), ServiceFamily.FTP)
+        self.assertEqual(classify_service_family(3389, "tcp", "ms-wbt-server", "xrdp"), ServiceFamily.REMOTE_ACCESS)
+
+    def test_ingest_extracts_cves_and_clues(self) -> None:
+        target = HostTarget(ip="10.10.10.5", os_name="Linux", os_accuracy=95)
+        svc = target.get_or_create_port(80, "tcp")
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.nse_scripts["http-vuln-cve2021-41773"] = "VULNERABLE: Path traversal CVE-2021-41773"
+
+        self.engine.ingest_port_service(target, svc, source="nmap_sv")
+
+        self.assertEqual(svc.family, ServiceFamily.WEB)
+        self.assertIn("CVE-2021-41773", svc.nse_cves)
+        self.assertTrue(any(c.kind == "product" and c.value == "Apache httpd" for c in svc.clues))
+        self.assertTrue(any(c.kind == "version" and c.value == "2.4.49" for c in svc.clues))
+        self.assertTrue(any(c.kind == "cve" and c.value == "CVE-2021-41773" for c in svc.clues))
+
+    def test_follow_up_scripts_run_once_per_port(self) -> None:
+        svc = PortService(port=445, protocol="tcp", service_name="microsoft-ds", product="Samba")
+        svc.family = ServiceFamily.SMB
+
+        first = self.engine.follow_up_scripts_for_port(svc)
+        self.assertIn("smb-os-discovery", first)
+
+        svc.follow_up_ran = True
+        second = self.engine.follow_up_scripts_for_port(svc)
+        self.assertEqual(second, [])
+
+    def test_extract_cves_deduplicates_and_normalizes(self) -> None:
+        raw = "Found cve-2017-0144 and CVE-2017-0144 plus CVE-2021-44228."
+        self.assertEqual(extract_cves_from_text(raw), ["CVE-2017-0144", "CVE-2021-44228"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+{
+  "workspace": "default",
+  "lhost": "",
+  "lport": 4444,
+  "output_dir": "",
+  "modules_file": "",
+  "whitelist_file": "",
+  "nvd_cache_ttl_hours": 24,
+  "max_candidates_per_port": 5,
+  "msf_path": "",
+  "ruby_exec": false
+}

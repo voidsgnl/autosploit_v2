@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autosploit-v2"
+version = "2.0.0"
+description = "Modular security analysis and verification pipeline using Nmap, Shodan, NVD 2.0, and Metasploit."
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+autosploit = "autosploit:main"
+
+[tool.setuptools]
+py-modules = ["autosploit"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = [
+    "core*",
+    "intel*",
+    "scanner*",
+    "verifier*",
+    "ui*",
+]
+exclude = [
+    "config*",
+    "tests*",
+]

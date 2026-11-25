@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from core.models import HostTarget, ServiceFamily
+from core.models import Clue, HostTarget, ServiceFamily
 from scanner.matcher import StrictCandidateMatcher
 
 
@@ -75,6 +75,46 @@ class MatcherTests(unittest.TestCase):
         ranked = self.matcher.match_port(target, pg_svc, modules)
         matched_names = [c.module for c in ranked]
         self.assertEqual(matched_names, ["exploit/linux/postgres/postgres_payload"])
+
+
+    def test_family_similarity_alone_does_not_create_candidates(self) -> None:
+        target = HostTarget(ip="192.0.2.10")
+        svc = target.get_or_create_port(80, "tcp")
+        svc.service_name = "http"
+        svc.family = ServiceFamily.WEB
+
+        modules = [
+            "exploit/multi/http/apache_james_file_upload",
+            "exploit/multi/http/apache_superset_cookie_sig_rce",
+            "exploit/multi/http/apache_apisix_api_gateway",
+        ]
+        self.assertEqual(self.matcher.match_port(target, svc, modules), [])
+
+    def test_host_level_clues_do_not_leak_between_services(self) -> None:
+        target = HostTarget(ip="192.0.2.11")
+        target.clues.append(
+            Clue(source="nmap_nse", kind="product", value="WordPress", confidence=0.9)
+        )
+        svc = target.get_or_create_port(22, "tcp")
+        svc.service_name = "ssh"
+        svc.product = "OpenSSH"
+        svc.version = "9.2"
+        svc.family = ServiceFamily.SSH
+
+        modules = ["exploit/unix/webapp/wordpress_plugin_upload"]
+        self.assertEqual(self.matcher.match_port(target, svc, modules), [])
+
+    def test_host_wide_cve_is_not_assigned_to_every_service(self) -> None:
+        target = HostTarget(ip="192.0.2.12")
+        target.shodan_cves = ["CVE-2021-41773"]
+        svc = target.get_or_create_port(22, "tcp")
+        svc.service_name = "ssh"
+        svc.product = "OpenSSH"
+        svc.version = "9.2"
+        svc.family = ServiceFamily.SSH
+
+        modules = ["exploit/multi/http/apache_normalize_path_rce"]
+        self.assertEqual(self.matcher.match_port(target, svc, modules), [])
 
 
 if __name__ == "__main__":

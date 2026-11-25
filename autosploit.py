@@ -76,6 +76,30 @@ def load_config(
         return {}
 
 
+def validate_port_spec(value: str) -> str:
+    """Validate Nmap TCP port lists/ranges without allowing malformed or out-of-range values."""
+    if not value or not value.strip():
+        raise argparse.ArgumentTypeError("port specification cannot be empty")
+
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            raise argparse.ArgumentTypeError("empty item in port specification")
+        parts = item.split("-")
+        if len(parts) not in (1, 2) or any(not part.isdigit() for part in parts):
+            raise argparse.ArgumentTypeError(
+                f"invalid port item '{item}'; use ports, ranges, or comma-separated combinations"
+            )
+        start = int(parts[0])
+        end = int(parts[-1])
+        if not 1 <= start <= 65535 or not 1 <= end <= 65535:
+            raise argparse.ArgumentTypeError("ports must be between 1 and 65535")
+        if start > end:
+            raise argparse.ArgumentTypeError(f"invalid descending port range '{item}'")
+
+    return value.strip()
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="autosploit",
@@ -100,6 +124,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     targets.add_argument(
         "--max-hosts", type=int, default=4096,
         help="Maximum expanded hosts allowed from CIDR ranges (default: 4096).",
+    )
+    targets.add_argument(
+        "-p", "--ports", type=validate_port_spec, default=None,
+        help="Ports to scan (e.g. 22,80,443 or 1-1024 or 22,80,8000-8100; default: top 1000).",
     )
 
     msf = parser.add_argument_group("Metasploit configuration")
@@ -349,7 +377,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         def _on_progress(msg: str) -> None:
             prog.update(task, detail=msg.strip())
 
-        targets_by_ip = scanner.run_pipeline(target_ips, on_progress=_on_progress)
+        targets_by_ip = scanner.run_pipeline(target_ips, on_progress=_on_progress, ports=args.ports)
 
     responsive_hosts = list(targets_by_ip.values())
     open_port_count = sum(

@@ -405,11 +405,14 @@ class StrictCandidateMatcher:
             declared_platforms = {str(p).lower() for p in mod_meta.get("platforms", [])}
             known_platforms = {
                 "linux": {"linux", "unix"},
-                "windows": {"windows"},
+                "windows": {"windows", "win", "win32", "win64"},
                 "osx": {"osx", "macos", "darwin"},
             }
+            recognized = declared_platforms & {
+                "linux", "unix", "bsd", "windows", "win", "win32", "win64",
+                "osx", "macos", "darwin",
+            }
             compatible = known_platforms.get(os_key, set())
-            recognized = declared_platforms & {"linux", "unix", "bsd", "windows", "osx", "macos", "darwin"}
             if compatible and recognized and not (declared_platforms & compatible):
                 continue
 

@@ -115,7 +115,7 @@ API_TOKEN                     yes       API token
 
         self.assertEqual(len(calls), 1)
         self.assertEqual(verdict.status, VerdictStatus.INCONCLUSIVE)
-        self.assertIn("API_TOKEN", verdict.summary)
+        self.assertIn("API_TOKEN", verdict.evidence[0])
 
 
 if __name__ == "__main__":

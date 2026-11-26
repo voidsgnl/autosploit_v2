@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from core.models import VerdictStatus
-from verifier.msf_runner import _classify_check_output
+from verifier.msf_runner import (\n    _classify_check_output,\n    _missing_required_options,\n    _parse_required_options,\n)
 
 
 class MetasploitCheckClassificationTests(unittest.TestCase):
@@ -48,6 +48,43 @@ class MetasploitCheckClassificationTests(unittest.TestCase):
         label, verdict, _ = _classify_check_output("runtime exception", 1)
         self.assertEqual(label, "error")
         self.assertIsNone(verdict)
+
+    def test_required_options_are_parsed_from_show_options_table(self) -> None:
+        output = """Name         Current Setting  Required  Description
+----         ---------------  --------  -----------
+RHOSTS       192.0.2.10       yes       Target address
+RPORT        8080             yes       Target port
+TARGETURI                     yes       Base path
+VERBOSE      false            no        Verbose output
+"""
+        self.assertEqual(
+            _parse_required_options(output),
+            {"RHOSTS", "RPORT", "TARGETURI"},
+        )
+
+    def test_required_options_respect_existing_candidate_configuration(self) -> None:
+        output = """Name         Current Setting  Required  Description
+----         ---------------  --------  -----------
+RHOSTS       192.0.2.10       yes       Target address
+RPORT        8080             yes       Target port
+TARGETURI                     yes       Base path
+SSL                           no        Use SSL
+"""
+        self.assertEqual(
+            _missing_required_options(output, {"TARGETURI": "/login"}),
+            [],
+        )
+        self.assertEqual(
+            _missing_required_options(output, {}),
+            ["TARGETURI"],
+        )
+
+    def test_blank_required_option_value_is_treated_as_missing(self) -> None:
+        output = """Name         Current Setting  Required  Description
+----         ---------------  --------  -----------
+API_TOKEN                     yes       API token
+"""
+        self.assertEqual(_missing_required_options(output, {"API_TOKEN": "  "}), ["API_TOKEN"])
 
 
 if __name__ == "__main__":

@@ -174,7 +174,7 @@ def _parse_required_options(raw_text: str) -> set[str] | None:
 def _missing_required_options(
     raw_text: str,
     supplied: dict[str, str],
- ) -> list[str] | None:
+) -> list[str] | None:
     """Return missing required options, or None when the schema is unavailable.
 
     RHOSTS/RHOST and RPORT are supplied by the target itself; every other
@@ -306,7 +306,7 @@ class MetasploitRunner:
         nvd_by_cve: dict[str, dict] | None = None,
         dry_run: bool = False,
     ) -> VerificationVerdict:
-        """Run MSF check when supported; otherwise fall back automatically to evidence analysis."""
+        """Inspect required options, run a non-destructive check, then classify its evidence."""
         if not MODULE_PATH_RE.fullmatch(candidate.module):
             return self.fallback.analyze(
                 candidate,

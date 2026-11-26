@@ -147,7 +147,7 @@ def _parse_required_options(raw_text: str) -> set[str]:
     """Extract required option names from the Metasploit 'show options' table."""
     required: set[str] = set()
     in_table = False
-    row_re = re.compile(r"^\\s*(\\S+)\\s+(.*?)\\s{2,}(yes|no)\\s{2,}.*$", re.IGNORECASE)
+    row_re = re.compile(r"^\s*(\S+)\s+(.*?)\s{2,}(yes|no)\s{2,}.*$", re.IGNORECASE)
     for line in (raw_text or "").splitlines():
         lowered = line.lower()
         if "name" in lowered and "current setting" in lowered and "required" in lowered:
@@ -157,7 +157,7 @@ def _parse_required_options(raw_text: str) -> set[str]:
             continue
         if not line.strip():
             continue
-        if re.match(r"^\\s*\\+[-+]+\\s*$", line):
+        if re.match(r"^\s*\+[-+]+\s*$", line):
             continue
         match = row_re.match(line)
         if not match:

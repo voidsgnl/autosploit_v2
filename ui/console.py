@@ -25,6 +25,12 @@ class AnalystConsole:
             hn_info = f" ({t.hostname})" if t.hostname else ""
             self.stream(f"Host: {t.ip}{hn_info}{os_info}")
             grouped = t.open_ports_by_family()
+            if not grouped:
+                reachability_message = {
+                    "down": "Nmap reports this host is down.",
+                    "no_response": "No response to discovery probes; host may be down, filtered, or blocking probes.",
+                }.get(t.reachability, "No open ports were reported.")
+                self.stream(f"  - {reachability_message}")
             for family, svcs in grouped.items():
                 port_bits = []
                 for s in sorted(svcs, key=lambda x: x.port):

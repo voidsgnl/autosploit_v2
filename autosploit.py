@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
 import traceback
 from pathlib import Path
 from typing import Any
+from rich.text import Text
 
 from core.auth import select_authorized_verdicts
 from core.models import (
@@ -142,6 +144,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-p", "--ports", type=validate_port_spec, default=None,
         help="Ports to scan (e.g. 22,80,443 or 1-1024 or 22,80,8000-8100; default: top 1000).",
     )
+    os_scan = targets.add_mutually_exclusive_group()
+    os_scan.add_argument(
+        "--os-detection", dest="os_detection", action="store_true", default=True,
+        help="Run Nmap OS fingerprinting during deep probes (default).",
+    )
+    os_scan.add_argument(
+        "--no-os-detection", dest="os_detection", action="store_false",
+        help="Skip Nmap OS fingerprinting during deep probes.",
+    )
 
     msf = parser.add_argument_group("Metasploit configuration")
     msf.add_argument(
@@ -169,8 +180,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Local listener IP, if needed.",
     )
     msf.add_argument(
-        "--lport", type=int, default=4444,
+        "--lport", type=int, default=None,
         help="Local listener port (default: 4444).",
+    )
+    msf.add_argument(
+        "--msf-option", action="append", default=[], metavar="NAME=VALUE",
+        help="Set a Metasploit module option for every applicable module (repeatable).",
+    )
+    msf.add_argument(
+        "--msf-module-option", action="append", default=[],
+        metavar="MODULE:NAME=VALUE",
+        help="Set an option for one Metasploit module only (repeatable).",
+    )
+    msf.add_argument(
+        "--msf-auxiliary-checks", action="store_true",
+        help=(
+            "Opt in to targeted SMB MS17-010, RDP BlueKeep, and SMTP NTLM-domain "
+            "checks after service discovery."
+        ),
     )
 
     matching = parser.add_argument_group("Matching")
@@ -283,6 +310,167 @@ def _print_verdicts(verdicts: list[VerificationVerdict]) -> None:
     print_verdicts_table(verdicts)
 
 
+def _print_report_paths(report_path: Path, partial: bool = False) -> None:
+    label = "Partial session reports" if partial else "Session reports"
+    console.print(f"\n[ok]✔ {label} saved:[/ok]")
+    console.print(f"  JSON: {report_path}")
+    pdf_path = report_path.with_suffix(".pdf")
+    if pdf_path.exists():
+        console.print(f"  PDF:  {pdf_path}")
+    else:
+        console.print("  PDF:  unavailable; install dependencies with `pip install -r requirements.txt`")
+
+
+def _prompt_required_msf_options(
+    candidate: CandidateModule,
+    required_options: list[tuple[str, str]],
+) -> dict[str, str]:
+    """Explain and collect missing Metasploit settings from an interactive analyst."""
+    console.print(Text(
+        f"\n{candidate.module} on {candidate.target_ip}:{candidate.port} "
+        "requires additional settings before its check can run."
+    ))
+    console.print(Text("Enter a value for each required option, or leave it blank to skip."))
+    values: dict[str, str] = {}
+    for name, description in required_options:
+        sensitive = any(
+            token in name.upper()
+            for token in ("PASS", "TOKEN", "SECRET", "API_KEY", "CREDENTIAL", "AUTH")
+        )
+        console.print(Text(f"{name}: {description}" if description else name))
+        if sensitive:
+            console.print(Text("Input is hidden while you type; press Enter to submit."))
+        prompt = f"Value for {name} (leave blank to skip): "
+        try:
+            value = (getpass.getpass(prompt) if sensitive else input(prompt)).strip()
+        except EOFError:
+            console.print(
+                f"[warn]No terminal input was available; {name} was left unset. "
+                "This check will be skipped if the option remains required.[/warn]"
+            )
+            break
+        if value:
+            values[name] = value
+    return values
+
+
+def _run_auxiliary_enrichment(
+    msf: MetasploitRunner,
+    targets: list[HostTarget],
+    session: RunSessionState,
+) -> None:
+    """Run only the explicitly opted-in, service-scoped Metasploit probes."""
+    from core.models import Clue, ServiceFamily
+
+    for target in targets:
+        open_services = [svc for svc in target.ports.values() if svc.state == "open"]
+        plan: list[tuple[str, PortService]] = []
+
+        smb_services = sorted(
+            (
+                svc for svc in open_services
+                if svc.family == ServiceFamily.SMB and svc.port in (139, 445)
+            ),
+            key=lambda svc: (svc.port != 445, svc.port),
+        )
+        if smb_services:
+            plan.append(("auxiliary/scanner/smb/smb_ms17_010", smb_services[0]))
+
+        rdp_services = [
+            svc for svc in open_services
+            if svc.family == ServiceFamily.REMOTE_ACCESS and svc.port == 3389
+        ]
+        if rdp_services:
+            plan.append(("auxiliary/scanner/rdp/cve_2019_0708_bluekeep", rdp_services[0]))
+
+        smtp_services = sorted(
+            (
+                svc for svc in open_services
+                if svc.family == ServiceFamily.MAIL
+                and (svc.port in (25, 465, 587, 2525) or "smtp" in svc.service_name.lower())
+            ),
+            key=lambda svc: ({25: 0, 587: 1, 465: 2, 2525: 3}.get(svc.port, 4), svc.port),
+        )
+        if smtp_services:
+            plan.append(("auxiliary/scanner/smtp/smtp_ntlm_domain", smtp_services[0]))
+
+        for module, svc in plan:
+            console.print(
+                f"[dim]Metasploit auxiliary check: {target.ip}:{svc.port} "
+                f"({module})[/dim]"
+            )
+            output, returncode = msf.run_auxiliary_probe(
+                module, target.ip, svc.port,
+            )
+            if returncode != 0:
+                session.record_error(
+                    f"Auxiliary check {module} failed for {target.ip}:{svc.port} "
+                    f"(exit {returncode})."
+                )
+                continue
+
+            lowered = output.lower()
+            if module.endswith("smb_ms17_010") and "host is likely vulnerable to ms17-010" in lowered:
+                cves = (
+                    "CVE-2017-0143", "CVE-2017-0144", "CVE-2017-0145",
+                    "CVE-2017-0146", "CVE-2017-0147", "CVE-2017-0148",
+                )
+                for cve in cves:
+                    svc.add_clue(Clue(
+                        source="metasploit_auxiliary",
+                        kind="cve",
+                        value=cve,
+                        confidence=0.95,
+                        metadata={"module": module},
+                    ))
+                console.print(f"[warn]MSF reports {target.ip}:{svc.port} likely vulnerable to MS17-010.[/warn]")
+            elif module.endswith("cve_2019_0708_bluekeep") and "incorrectly-bound ms_t120 channel" in lowered:
+                svc.add_clue(Clue(
+                    source="metasploit_auxiliary",
+                    kind="cve",
+                    value="CVE-2019-0708",
+                    confidence=0.95,
+                    metadata={"module": module},
+                ))
+                console.print(f"[warn]MSF reports {target.ip}:{svc.port} vulnerable to BlueKeep.[/warn]")
+            elif module.endswith("smtp_ntlm_domain"):
+                match = re.search(r"\bDomain:\s*([^\s\r\n]+)", output, re.IGNORECASE)
+                if match:
+                    domain = match.group(1).strip()
+                    target.clues.append(Clue(
+                        source="metasploit_auxiliary",
+                        kind="smtp_domain",
+                        value=domain,
+                        confidence=0.9,
+                        metadata={"port": svc.port},
+                    ))
+                    svc.add_clue(Clue(
+                        source="metasploit_auxiliary",
+                        kind="smtp_domain",
+                        value=domain,
+                        confidence=0.9,
+                    ))
+                    console.print(f"[dim]SMTP advertised NTLM domain {domain} on {target.ip}:{svc.port}.[/dim]")
+
+
+def _has_auxiliary_targets(targets: list[HostTarget]) -> bool:
+    from core.models import ServiceFamily
+
+    for target in targets:
+        for svc in target.ports.values():
+            if svc.state != "open" or svc.protocol != "tcp":
+                continue
+            if svc.family == ServiceFamily.SMB and svc.port in (139, 445):
+                return True
+            if svc.family == ServiceFamily.REMOTE_ACCESS and svc.port == 3389:
+                return True
+            if svc.family == ServiceFamily.MAIL and (
+                svc.port in (25, 465, 587, 2525) or "smtp" in svc.service_name.lower()
+            ):
+                return True
+    return False
+
+
 # ── main pipeline ──────────────────────────────────────────────────────────
 
 def run_pipeline(args: argparse.Namespace) -> int:
@@ -326,12 +514,77 @@ def run_pipeline(args: argparse.Namespace) -> int:
     ruby_exec = bool(args.ruby_exec or cfg.get("ruby_exec", False))
     lhost = args.lhost or cfg.get("lhost") or os.environ.get("LHOST", "")
     lport = int(args.lport or cfg.get("lport") or os.environ.get("LPORT", "4444"))
+    config_msf_options = cfg.get("msf_options") or {}
+    if not isinstance(config_msf_options, dict):
+        print_warning(
+            "The 'msf_options' config value must be a JSON object.",
+            ["Set it as {\"TARGETURI\": \"/\"} in config/defaults.json."],
+        )
+        return 2
+    msf_options = {
+        str(key).strip().upper(): str(value)
+        for key, value in config_msf_options.items()
+        if str(key).strip() and str(value).strip()
+    }
+    config_module_options = cfg.get("msf_module_options") or {}
+    if not isinstance(config_module_options, dict):
+        print_warning(
+            "The 'msf_module_options' config value must map module paths to option objects.",
+            ["See the msf_module_options example in config/defaults.json."],
+        )
+        return 2
+    msf_module_options: dict[str, dict[str, str]] = {}
+    for module_name, options in config_module_options.items():
+        if not isinstance(options, dict):
+            print_warning(
+                f"Options for module '{module_name}' must be a JSON object.",
+                ["Example: {\"exploit/multi/http/example\": {\"TARGETURI\": \"/\"}}"],
+            )
+            return 2
+        msf_module_options[str(module_name).strip()] = {
+            str(key).strip().upper(): str(value)
+            for key, value in options.items()
+            if str(key).strip() and str(value).strip()
+        }
+    for item in args.msf_option:
+        if "=" not in item:
+            print_warning(
+                f"Invalid --msf-option '{item}'; expected NAME=VALUE.",
+                ["sudo ./start.sh -t 127.0.0.1 --msf-option TARGETURI=/"],
+            )
+            return 2
+        key, value = item.split("=", 1)
+        if not key.strip() or not value.strip():
+            print_warning(
+                f"Invalid --msf-option '{item}'; both NAME and VALUE are required.",
+                ["sudo ./start.sh -t 127.0.0.1 --msf-option TARGETURI=/"],
+            )
+            return 2
+        msf_options[key.strip().upper()] = value.strip()
+    for item in args.msf_module_option:
+        if "=" not in item or ":" not in item.split("=", 1)[0]:
+            print_warning(
+                f"Invalid --msf-module-option '{item}'; expected MODULE:NAME=VALUE.",
+                ["--msf-module-option exploit/multi/http/example:TARGETURI=/"],
+            )
+            return 2
+        module_name, assignment = item.split(":", 1)
+        key, value = assignment.split("=", 1)
+        if not module_name.strip() or not key.strip() or not value.strip():
+            print_warning(
+                f"Invalid --msf-module-option '{item}'; module, name, and value are required.",
+                ["--msf-module-option exploit/multi/http/example:TARGETURI=/"],
+            )
+            return 2
+        msf_module_options.setdefault(module_name.strip(), {})[key.strip().upper()] = value.strip()
     use_sudo = bool(getattr(args, "sudo", False))
 
     pipeline_cfg = PipelineConfig(
         workspace=workspace,
         lhost=lhost,
         lport=lport,
+        msf_options=msf_options,
+        msf_module_options=msf_module_options,
         output_dir=args.report_dir or cfg.get("report_dir", ""),
         modules_file=args.modules_file or "",
         msf_path=msf_path,
@@ -355,33 +608,94 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
         def _on_progress(msg: str) -> None:
             prog.update(task, detail=msg.strip())
+            if msg.startswith((
+                "[1/4] Discovery completed in",
+                "[2/4] Deep probing and follow-ups completed in",
+                "[Nmap pass]",
+            )):
+                console.print(f"[dim]{msg}[/dim]")
 
         targets_by_ip = scanner.run_pipeline(
-            target_ips, on_progress=_on_progress, ports=args.ports
+            target_ips,
+            on_progress=_on_progress,
+            ports=args.ports,
+            os_detection=args.os_detection,
         )
 
     responsive_hosts = list(targets_by_ip.values())
+    hosts_with_open_ports = sum(
+        any(svc.state == "open" for svc in host.ports.values())
+        for host in responsive_hosts
+    )
     for host in responsive_hosts:
         session.add_target(host)
+
+    if args.msf_auxiliary_checks:
+        if args.dry_run:
+            console.print("[dim]Skipping Metasploit auxiliary checks in dry-run mode.[/dim]")
+        elif not _has_auxiliary_targets(responsive_hosts):
+            console.print("[dim]No eligible SMB, RDP, or SMTP services for auxiliary checks.[/dim]")
+        else:
+            auxiliary_msf = MetasploitRunner(
+                msf_path=msf_path,
+                ruby_exec=ruby_exec,
+                workspace=workspace,
+                lhost=lhost,
+                lport=lport,
+                msf_options=msf_options,
+                msf_module_options=msf_module_options,
+                use_sudo=use_sudo,
+            )
+            ready, detail = auxiliary_msf.preflight_check()
+            if not ready:
+                session.record_error(f"Auxiliary Metasploit preflight failed: {detail}")
+                print_warning(
+                    f"Skipping opt-in Metasploit auxiliary checks: {detail}",
+                    ["Install Metasploit or pass --msf-path /path/to/msfconsole."],
+                )
+            else:
+                console.print(f"[dim]Running allowlisted Metasploit checks ({detail}).[/dim]")
+                _run_auxiliary_enrichment(auxiliary_msf, responsive_hosts, session)
 
     open_port_count = sum(
         1 for h in responsive_hosts for s in h.ports.values() if s.state == "open"
     )
     console.print(
         f"[ok]✔[/ok] Stage 1–2 complete: "
-        f"[bold]{len(responsive_hosts)}[/bold] host(s), "
+        f"[bold]{hosts_with_open_ports}[/bold] host(s) with open ports, "
         f"[bold]{open_port_count}[/bold] open port(s)"
     )
     _print_consolidated_intel(responsive_hosts)
 
-    if not responsive_hosts or open_port_count == 0:
+    responsive_count = sum(host.reachability == "up" for host in responsive_hosts)
+    if responsive_hosts and hosts_with_open_ports == 0 and responsive_count:
+        scan_scope = f"requested ports {args.ports}" if args.ports else "the default top 1000 ports"
+        console.print(
+            f"[warn]Nmap reached {responsive_count} host(s), but found no open ports in {scan_scope}. "
+            "The target may be online while the selected ports are closed or filtered.[/warn]"
+        )
+    elif responsive_hosts and hosts_with_open_ports == 0:
+        console.print(
+            "[warn]No targets responded to discovery probes. Targets may be down, filtered, or blocking probes.[/warn]"
+        )
+    elif not responsive_hosts:
         print_warning(
-            "No live hosts with open ports were detected during discovery.",
+            "Nmap returned no host records for the supplied targets.",
             [
                 "sudo ./start.sh -t 127.0.0.1",
                 "sudo ./start.sh -t 192.168.1.0/28",
             ],
         )
+
+    if open_port_count == 0:
+        console.print(
+            "[dim]Skipping module matching and Metasploit verification because no open services were found.[/dim]"
+        )
+        report_path = session.save_report(
+            report_dir, include_nvd=pipeline_cfg.include_nvd_in_report
+        )
+        _print_report_paths(report_path)
+        return 0
 
     # ── Stage 3: matching ────────────────────────────────────────────────
     try:
@@ -394,7 +708,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         report_path = session.save_report(
             report_dir, include_nvd=pipeline_cfg.include_nvd_in_report
         )
-        console.print(f"\n[ok]✔ Partial session report saved to[/ok] {report_path}")
+        _print_report_paths(report_path, partial=True)
         return 4
 
     try:
@@ -409,7 +723,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         module_metadata = {}
 
     console.print(
-        f"[dim]Loaded local metadata for {len(module_metadata)}/{len(modules)} Metasploit modules.[/dim]"
+        f"[dim]Loaded local metadata for {len(module_metadata)}/{len(modules)} Metasploit modules "
+        "(unchanged modules use the local cache).[/dim]"
     )
 
     matcher = StrictCandidateMatcher(
@@ -463,12 +778,34 @@ def run_pipeline(args: argparse.Namespace) -> int:
     _print_candidates(candidates)
 
     # ── Stage 4: verification + authorization + execution ────────────────
+    stage4_progress_state: dict[str, Any] = {"progress": None}
+
+    def _prompt_with_progress_paused(
+        candidate: CandidateModule,
+        required_options: list[tuple[str, str]],
+    ) -> dict[str, str]:
+        active_progress = stage4_progress_state.get("progress")
+        if active_progress is not None:
+            active_progress.stop()
+        try:
+            return _prompt_required_msf_options(candidate, required_options)
+        finally:
+            if active_progress is not None:
+                active_progress.start()
+
     msf = MetasploitRunner(
         msf_path=msf_path,
         ruby_exec=ruby_exec,
         workspace=workspace,
         lhost=lhost,
         lport=lport,
+        msf_options=msf_options,
+        msf_module_options=msf_module_options,
+        option_prompt=(
+            _prompt_with_progress_paused
+            if not args.yes and sys.stdin.isatty()
+            else None
+        ),
         use_sudo=use_sudo,
     )
 
@@ -486,7 +823,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             report_path = session.save_report(
                 report_dir, include_nvd=pipeline_cfg.include_nvd_in_report
             )
-            console.print(f"\n[ok]✔ Partial session report saved to[/ok] {report_path}")
+            _print_report_paths(report_path, partial=True)
             return 3
         console.print(f"[ok][4/4] msfconsole ready:[/ok] {detail}")
 
@@ -498,6 +835,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     verdicts: list[VerificationVerdict] = []
     with stage4_verification(len(candidates)) as (prog, task):
+        stage4_progress_state["progress"] = prog
         for cand in candidates:
             prog.update(
                 task, detail=f"{cand.target_ip}:{cand.port} → {cand.module}"
@@ -586,7 +924,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     report_path = session.save_report(
         report_dir, include_nvd=pipeline_cfg.include_nvd_in_report
     )
-    console.print(f"\n[ok]✔ Session report saved to[/ok] {report_path}")
+    _print_report_paths(report_path)
     return 0
 
 
@@ -605,9 +943,7 @@ def main(argv: list[str] | None = None) -> int:
             return
         try:
             path = sess.save_report(out)
-            console.print(
-                f"\n[ok]✔ Partial session report saved to[/ok] {path}"
-            )
+            _print_report_paths(path, partial=True)
         except Exception as exc:
             console.print(
                 f"[err]✖ Could not write partial report: {exc}",

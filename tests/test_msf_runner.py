@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+import subprocess
+from pathlib import Path
 
 from core.models import CandidateModule, VerdictStatus
 from verifier.msf_runner import (
@@ -14,6 +16,54 @@ from verifier.msf_runner import (
 
 
 class MetasploitCheckClassificationTests(unittest.TestCase):
+    def test_required_option_prompt_supplies_value_before_check(self) -> None:
+        rc_contents = []
+        def fake_runner(command, timeout):
+            rc_contents.append(Path(command[-1]).read_text(encoding="utf-8"))
+            output = (
+                "Name         Current Setting  Required  Description\n"
+                "----         ---------------  --------  -----------\n"
+                "MAILTO                        yes       Recipient address\n"
+                if len(rc_contents) == 1 else "CheckCode::Safe"
+            )
+            return subprocess.CompletedProcess(command, 0, output, "")
+
+        prompts = []
+        runner = MetasploitRunner(
+            msf_path="msfconsole", runner=fake_runner,
+            option_prompt=lambda candidate, required: prompts.append(required) or {"MAILTO": "analyst@example.test"},
+        )
+        verdict = runner.verify_candidate(CandidateModule(
+            module="exploit/multi/http/example", target_ip="192.0.2.10", port=80,
+        ))
+
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(("MAILTO", "Recipient address"), prompts[0])
+        self.assertIn('set "MAILTO" "analyst@example.test"', rc_contents[1])
+        self.assertEqual(verdict.status, VerdictStatus.NOT_VULNERABLE)
+
+    def test_auxiliary_probe_is_allowlisted_and_uses_fixed_safe_options(self) -> None:
+        rc_contents = []
+        def fake_runner(command, timeout):
+            rc_contents.append(Path(command[-1]).read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(command, 0, "probe done", "")
+
+        runner = MetasploitRunner(msf_path="msfconsole", runner=fake_runner)
+        output, code = runner.run_auxiliary_probe(
+            "auxiliary/scanner/rdp/cve_2019_0708_bluekeep", "192.0.2.44", 3389,
+        )
+        self.assertEqual((output, code), ("probe done", 0))
+        self.assertIn('set RHOSTS "192.0.2.44"', rc_contents[0])
+        self.assertIn('set RPORT "3389"', rc_contents[0])
+        self.assertIn('set ACTION "Scan"', rc_contents[0])
+        self.assertIn("set THREADS 1", rc_contents[0])
+        with self.assertRaises(ValueError):
+            runner.run_auxiliary_probe("auxiliary/scanner/unknown", "192.0.2.44", 1)
+        with self.assertRaises(ValueError):
+            runner.run_auxiliary_probe(
+                "auxiliary/scanner/rdp/cve_2019_0708_bluekeep", "192.0.2.44", 70000,
+            )
+
     def test_vulnerable_requires_explicit_positive_check_code(self) -> None:
         label, verdict, _ = _classify_check_output("The target is vulnerable", 0)
         self.assertEqual(label, "vulnerable")

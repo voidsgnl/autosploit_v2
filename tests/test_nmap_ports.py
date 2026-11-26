@@ -60,6 +60,15 @@ class PortArgumentTests(unittest.TestCase):
     def test_cli_defaults_to_existing_top_1000_scope(self) -> None:
         args = parse_args(["-t", "127.0.0.1"])
         self.assertIsNone(args.ports)
+        self.assertTrue(args.os_detection)
+
+    def test_cli_can_opt_in_to_nmap_os_detection(self) -> None:
+        args = parse_args(["-t", "127.0.0.1", "--os-detection"])
+        self.assertTrue(args.os_detection)
+
+    def test_cli_can_skip_nmap_os_detection(self) -> None:
+        args = parse_args(["-t", "127.0.0.1", "--no-os-detection"])
+        self.assertFalse(args.os_detection)
 
     def test_rejects_invalid_port_specifications(self) -> None:
         for value in ("0", "65536", "80,", ",80", "90-10", "abc", "80--90"):
@@ -92,6 +101,47 @@ class NmapPortSelectionTests(unittest.TestCase):
         command = self._first_command(None)
         self.assertEqual(command[command.index("--top-ports") + 1], "1000")
         self.assertNotIn("-F", command)
+
+    def test_deep_probe_is_capped_at_maximum_port_count(self) -> None:
+        ports = "".join(
+            f'<port protocol="tcp" portid="{port}"><state state="open"/>'
+            f'<service name="unknown"/></port>'
+            for port in range(1000, 1065)
+        )
+        discovery_xml = f'<nmaprun><host><status state="up"/><address addr="192.0.2.30" addrtype="ipv4"/><ports>{ports}</ports></host></nmaprun>'
+        narrowed_xml = '<nmaprun><host><status state="up"/><address addr="192.0.2.30" addrtype="ipv4"/><ports/></host></nmaprun>'
+        commands: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            commands.append(cmd)
+            xml = discovery_xml if len(commands) == 1 else narrowed_xml
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=xml, stderr="")
+
+        scanner = IterativeNmapScanner(runner=fake_runner)
+        scanner.run_pipeline(["192.0.2.30"])
+
+        deep_command = next(cmd for cmd in commands if "-sV" in cmd)
+        selected_ports = deep_command[deep_command.index("-p") + 1].split(",")
+        self.assertEqual(len(selected_ports), 64)
+        self.assertNotIn("--version-light", deep_command)
+        self.assertIn("-O", deep_command)
+        self.assertIn("--osscan-limit", deep_command)
+
+    def test_os_detection_flags_are_omitted_when_disabled(self) -> None:
+        discovery_xml = '''<nmaprun><host><status state="up"/><address addr="192.0.2.31" addrtype="ipv4"/><ports><port protocol="tcp" portid="80"><state state="open"/><service name="http" product="Apache httpd"/></port></ports></host></nmaprun>'''
+        followup_xml = '''<nmaprun><host><status state="up"/><address addr="192.0.2.31" addrtype="ipv4"/><ports/></host></nmaprun>'''
+        commands: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+            commands.append(cmd)
+            xml = discovery_xml if len(commands) == 1 else followup_xml
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=xml, stderr="")
+
+        scanner = IterativeNmapScanner(runner=fake_runner)
+        scanner.run_pipeline(["192.0.2.31"], os_detection=False)
+        deep_command = next(cmd for cmd in commands if "-sV" in cmd)
+        self.assertNotIn("-O", deep_command)
+        self.assertNotIn("--osscan-limit", deep_command)
 
 
 if __name__ == "__main__":

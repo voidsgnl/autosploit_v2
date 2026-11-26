@@ -2,6 +2,8 @@
   "workspace": "default",
   "lhost": "",
   "lport": 4444,
+  "msf_options": {},
+  "msf_module_options": {},
   "output_dir": "",
   "modules_file": "",
   "whitelist_file": "",

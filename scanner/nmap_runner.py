@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 from typing import Callable, Iterable
 from xml.etree import ElementTree
 
@@ -22,6 +23,32 @@ SAFE_SERVICE_SCRIPTS: tuple[str, ...] = (
 MAX_DEEP_PROBE_PORTS = 64
 
 ProgressCallback = Callable[[str], None]
+
+
+_DEEP_PROBE_FAMILY_PRIORITY = {
+    ServiceFamily.WEB: 8,
+    ServiceFamily.SMB: 7,
+    ServiceFamily.DATABASE: 7,
+    ServiceFamily.MAIL: 7,
+    ServiceFamily.REMOTE_ACCESS: 6,
+    ServiceFamily.SSH: 5,
+    ServiceFamily.FTP: 5,
+    ServiceFamily.LDAP: 4,
+    ServiceFamily.DNS: 4,
+    ServiceFamily.NTP: 3,
+    ServiceFamily.OTHER: 0,
+}
+
+
+def _deep_probe_priority(svc: PortService) -> tuple[int, int, int, int, int]:
+    """Prefer ports with concrete identity and higher-value service clues."""
+    return (
+        -int(bool(svc.cpe)),
+        -int(bool(svc.version)),
+        -int(bool(svc.product)),
+        -_DEEP_PROBE_FAMILY_PRIORITY.get(svc.family, 0),
+        svc.port,
+    )
 
 
 def find_nmap_binary(custom_path: str = "") -> str:
@@ -55,8 +82,7 @@ def parse_nmap_xml(
 
     for host_el in root.findall("host"):
         status_el = host_el.find("status")
-        if status_el is not None and status_el.get("state") == "down":
-            continue
+        host_state = (status_el.get("state") or "unknown").lower() if status_el is not None else "unknown"
 
         ip = ""
         for addr_el in host_el.findall("address"):
@@ -68,6 +94,9 @@ def parse_nmap_xml(
             continue
 
         target = targets.setdefault(ip, HostTarget(ip=ip))
+        target.reachability = "up" if host_state == "up" else "down" if host_state == "down" else target.reachability
+        if target.reachability == "down":
+            continue
 
         hostnames_el = host_el.find("hostnames")
         if hostnames_el is not None and not target.hostname:
@@ -199,6 +228,7 @@ class IterativeNmapScanner:
         if not target_ips:
             return ""
         cmd = [self.nmap_path, *extra_args, "-oX", "-", *target_ips]
+        started = time.perf_counter()
         try:
             proc = self._runner(cmd, self.timeout)
         except subprocess.TimeoutExpired:
@@ -217,6 +247,10 @@ class IterativeNmapScanner:
             detail = (proc.stderr or "").strip().splitlines()
             reason = detail[-1] if detail else f"exit status {proc.returncode}"
             on_progress(f"[!] {stage} returned {proc.returncode}: {reason}")
+
+        elapsed = time.perf_counter() - started
+        if elapsed >= 5.0 and on_progress:
+            on_progress(f"[Nmap pass] {stage} took {elapsed:.1f}s.")
 
         return proc.stdout or ""
 
@@ -242,6 +276,7 @@ class IterativeNmapScanner:
         target_ips: Iterable[str],
         on_progress: ProgressCallback | None = None,
         ports: str | None = None,
+        os_detection: bool = True,
     ) -> dict[str, HostTarget]:
         """Run Stage 1 discovery/grouping and Stage 2 scoped narrowing + follow-ups."""
         ips = [ip.strip() for ip in target_ips if ip and ip.strip()]
@@ -253,6 +288,7 @@ class IterativeNmapScanner:
                 on_progress(msg)
 
         # ── Stage 1: discovery ────────────────────────────────────────────
+        discovery_started = time.perf_counter()
         emit(f"[1/4] Discovering live hosts & open ports across {len(ips)} target(s)...")
         discovery_args = ["-T4", "--open"]
         if ports:
@@ -264,9 +300,24 @@ class IterativeNmapScanner:
             ips, discovery_args,
             on_progress=on_progress, stage="Host discovery",
         )
-        targets = self._parse_pass(
-            disc_xml, on_progress=on_progress, stage="Host discovery",
-        )
+        try:
+            discovery_root = ElementTree.fromstring(disc_xml) if disc_xml.strip() else None
+        except ElementTree.ParseError:
+            targets = self._parse_pass(
+                disc_xml, on_progress=on_progress, stage="Host discovery",
+            )
+        else:
+            if discovery_root is None or discovery_root.tag != "nmaprun":
+                targets = {}
+            else:
+                targets = {ip: HostTarget(ip=ip) for ip in ips}
+                targets = self._parse_pass(
+                    disc_xml, existing_targets=targets,
+                    on_progress=on_progress, stage="Host discovery",
+                )
+        for target in targets.values():
+            if target.reachability == "unknown":
+                target.reachability = "no_response"
 
         for target in targets.values():
             for svc in target.ports.values():
@@ -277,14 +328,23 @@ class IterativeNmapScanner:
         open_count = sum(
             1 for t in targets.values() for s in t.ports.values() if s.state == "open"
         )
-        emit(f"[1/4] Found {len(targets)} responsive host(s) with {open_count} open port(s).")
+        responsive_count = sum(t.reachability == "up" for t in targets.values())
+        no_response_count = sum(t.reachability != "up" for t in targets.values())
+        emit(f"[1/4] Found {responsive_count} responsive host(s) with {open_count} open port(s).")
+        for target in targets.values():
+            if target.reachability == "down":
+                emit(f"[!] {target.ip}: Nmap reports the host is down.")
+            elif target.reachability == "no_response":
+                emit(f"[!] {target.ip}: no response to discovery probes; host may be down, filtered, or blocking probes.")
+        if no_response_count and responsive_count == 0:
+            emit("[!] No targets responded. Check that the hosts are online, the target addresses are correct, and the scan is allowed through the network path.")
+        emit(f"[1/4] Discovery completed in {time.perf_counter() - discovery_started:.1f}s.")
 
         # ── Stage 2: narrowing + follow-ups ───────────────────────────────
+        probing_started = time.perf_counter()
         for ip, target in targets.items():
-            open_ports = sorted(
-                {str(s.port) for s in target.ports.values() if s.state == "open"},
-                key=int,
-            )
+            open_services = [s for s in target.ports.values() if s.state == "open"]
+            open_ports = sorted({str(s.port) for s in open_services}, key=int)
             if not open_ports:
                 continue
 
@@ -296,31 +356,39 @@ class IterativeNmapScanner:
             if len(open_ports) > MAX_DEEP_PROBE_PORTS:
                 emit(f"[2/4] {ip}: {len(open_ports)} open ports exceeds "
                      f"MAX_DEEP_PROBE_PORTS={MAX_DEEP_PROBE_PORTS}; "
-                     f"deep-probing the first {MAX_DEEP_PROBE_PORTS} only.")
-                open_ports = open_ports[:MAX_DEEP_PROBE_PORTS]
+                     f"deep-probing the highest-priority {MAX_DEEP_PROBE_PORTS} only.")
+                ranked_ports = list(dict.fromkeys(
+                    svc.port for svc in sorted(open_services, key=_deep_probe_priority)
+                ))
+                selected_ports = set(ranked_ports[:MAX_DEEP_PROBE_PORTS])
+                open_ports = sorted(
+                    (str(port) for port in selected_ports), key=int,
+                )
+
+            scanned_ports = {int(port) for port in open_ports}
 
             # Mark previously-open ports as "unknown" so a dead port that
             # Nmap omits from this pass (because of --open) gets reconciled.
             # NOTE: iterate PortService objects, not int keys — target.ports
             # is keyed by "port/protocol" strings, not by int.
             prev_open_services = [
-                s for s in target.ports.values() if s.state == "open"
+                s for s in target.ports.values()
+                if s.state == "open" and s.port in scanned_ports
             ]
             for svc in prev_open_services:
                 svc.state = "unknown"
 
             port_csv = ",".join(open_ports)
             emit(f"[2/4] Deep-probing {ip} on open ports ({port_csv})...")
+            service_scan_args = ["-sV", "-p", port_csv]
+            if os_detection:
+                service_scan_args.extend(["-O", "--osscan-guess", "--osscan-limit"])
+            service_scan_args.extend(["--script", ",".join(SAFE_SERVICE_SCRIPTS), "--open"])
             narrow_xml = self._run_xml(
                 [ip],
-                [
-                    "-sV", "-O", "--osscan-guess",
-                    "-p", port_csv,
-                    "--script", ",".join(SAFE_SERVICE_SCRIPTS),
-                    "--open",
-                ],
+                service_scan_args,
                 on_progress=on_progress,
-                stage=f"Service/OS scan for {ip}",
+                stage=f"{'Service/OS' if os_detection else 'Service version'} scan for {ip}",
             )
             self._parse_pass(
                 narrow_xml, existing_targets=targets,
@@ -342,7 +410,11 @@ class IterativeNmapScanner:
             # ── Follow-up pass grouped by script set ─────────────────────
             follow_groups: dict[tuple[str, ...], list[int]] = {}
             for svc in target.ports.values():
-                if svc.state != "open" or svc.follow_up_ran:
+                if (
+                    svc.state != "open"
+                    or svc.follow_up_ran
+                    or svc.port not in scanned_ports
+                ):
                     continue
                 scripts = self.clue_engine.follow_up_scripts_for_port(svc)
                 if not scripts:
@@ -363,7 +435,7 @@ class IterativeNmapScanner:
                         "--open",
                     ],
                     on_progress=on_progress,
-                    stage=f"Clue follow-up {ip}:{port_csv_f}",
+                    stage=f"Clue follow-up {ip}:{port_csv_f} ({script_csv})",
                 )
                 self._parse_pass(
                     fup_xml, existing_targets=targets,
@@ -375,6 +447,8 @@ class IterativeNmapScanner:
                     self.clue_engine.ingest_port_service(
                         target, refreshed, source="followup",
                     )
+
+        emit(f"[2/4] Deep probing and follow-ups completed in {time.perf_counter() - probing_started:.1f}s.")
 
         final_open = sum(
             1 for t in targets.values() for s in t.ports.values() if s.state == "open"

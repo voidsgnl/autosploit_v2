@@ -83,6 +83,7 @@ class HostTarget:
     """Consolidated intelligence profile for a single target host."""
 
     ip: str
+    reachability: str = "unknown"
     hostname: str = ""
     os_name: str = ""
     os_accuracy: int = 0
@@ -138,11 +139,19 @@ class CandidateModule:
     matched_version: str = ""
     version_status: str = "unknown"
     module_type: str = "unknown"
+    module_scope: str = "unknown"
+    module_rank: str = "unknown"
+    target_names: list[str] = field(default_factory=list)
+    default_target: int | None = None
+    side_effects: list[str] = field(default_factory=list)
+    stability: list[str] = field(default_factory=list)
+    reliability: list[str] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
     prerequisites: list[str] = field(default_factory=list)
     module_options: dict[str, str] = field(default_factory=dict)
     supports_check: bool = False
     check_support: str = "unknown"
+    module_cves: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-safe dict representation; coerces sets/tuples/enums."""
@@ -186,6 +195,8 @@ class PipelineConfig:
     workspace: str = "default"
     lhost: str = ""
     lport: int = 4444
+    msf_options: dict[str, str] = field(default_factory=dict)
+    msf_module_options: dict[str, dict[str, str]] = field(default_factory=dict)
     output_dir: str = ""
     modules_file: str = ""
     msf_path: str = ""

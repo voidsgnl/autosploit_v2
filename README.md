@@ -65,7 +65,7 @@ AutoSploit v2 discovers network services, correlates service and threat-intellig
 - Safe `--dry-run` fallback analysis
 - Metasploit `check` support
 - Interactive or `-y` authorization
-- JSON session reports
+- JSON session data and analyst-ready PDF reports
 
 </td>
 </tr>
@@ -181,6 +181,9 @@ Remove `--dry-run` only after confirming authorization and reviewing the selecte
 |:--|:--|
 | `-t, --target` | IP, hostname, comma-separated targets, or CIDR range |
 | `-T, --targets-file` | File containing targets; `#` lines are comments |
+| `-p, --ports` | Ports or ranges to scan; defaults to Nmap's top 1000 |
+| `--os-detection` | Run Nmap OS fingerprinting (default) |
+| `--no-os-detection` | Skip Nmap OS fingerprinting |
 | `--max-hosts` | Maximum CIDR hosts to expand; default `4096` |
 | `--modules-file` | Metasploit module paths, one per line |
 | `--msf-path` | Explicit `msfconsole` binary path |
@@ -189,6 +192,9 @@ Remove `--dry-run` only after confirming authorization and reviewing the selecte
 | `--workspace` | Metasploit workspace; default `default` |
 | `--lhost` | Local listener IP |
 | `--lport` | Local listener port; default `4444` |
+| `--msf-option NAME=VALUE` | Set an additional Metasploit module option; repeat for multiple options |
+| `--msf-module-option MODULE:NAME=VALUE` | Set an option for one Metasploit module only |
+| `--msf-auxiliary-checks` | Opt in to targeted SMB, RDP, and SMTP Metasploit checks |
 | `--max-candidates-per-service` | Maximum ranked candidates; default `5` |
 | `--min-score` | Minimum candidate score; default `1.0` |
 | `--dry-run` | Skip live checks and exploitation |
@@ -212,22 +218,58 @@ flowchart LR
     D --> E[Check / Fallback Analysis]
     E --> F[Authorization Gate]
     F --> G[Optional Execution]
-    G --> H[JSON Session Report]
+    G --> H[JSON and PDF Session Reports]
 ```
 
 ## 📊 Session Reports
 
-Reports are written as `report_*.json`.
+Each run writes a machine-readable `report_*.json` and a formatted
+`report_*.pdf` for analyst review.
 
 - **Default:** `~/.local/state/autosploit_v2`
 - **Custom:** `--report-dir ./reports`
-- **Contents:** targets, open services, candidates, verdicts, and executions
+- **PDF sections:** run summary, host reachability, discovered services, ranked module candidates,
+  verification verdicts, authorized execution results, and run notes
+- **JSON contents:** full targets, clues, candidates, verdicts, executions, and errors
+- **PDF support:** installed with the standard Python dependencies (`reportlab`)
 
 Generated `reports/` output is excluded by `.gitignore`.
 
 ## ⚙️ Configuration
 
 The default settings live in [config/defaults.json](config/defaults.json).
+
+Metasploit module options can be supplied globally with repeated
+`--msf-option NAME=VALUE` flags or the `msf_options` object, and per-module with
+`--msf-module-option MODULE:NAME=VALUE` or the `msf_module_options` object in
+`config/defaults.json`. Per-module values override global values. AutoSploit sets target options
+from the scanned host and port, and applies configured `LHOST`/`LPORT` and
+module options during verification and authorized execution after checking each
+module's supported option names.
+Required options that have neither a Metasploit default nor a configured value
+are requested interactively with their Metasploit descriptions before the
+check. Leaving a value blank skips the check; non-interactive runs report the
+missing options instead. Prompted values are kept for the current process and
+redacted from saved Metasploit output.
+
+For example, the installed Barracuda SMTP exploit requires a recipient address
+(`MAILTO`) without a default. Supply the address for your authorized test target:
+
+```bash
+./start.sh -t 192.0.2.10 \
+  --msf-module-option exploit/linux/smtp/barracuda_esg_spreadsheet_rce:MAILTO=recipient@example.test
+```
+
+Other SMTP modules can require `MAILFROM` as well. Modules that define defaults,
+such as Exim's `root@localhost` and `postmaster@localhost`, use those defaults
+without extra configuration.
+
+Targeted Metasploit auxiliary checks are opt-in with `--msf-auxiliary-checks`.
+They run only the SMB MS17-010 check, the RDP BlueKeep scan action, and SMTP
+NTLM-domain extraction when matching services were discovered. The BlueKeep
+action is explicitly set to `Scan`; enumeration and login modules are not run.
+The SMB check connects to `IPC$`; Metasploit marks its side effects unknown, so
+enable this flag only for targets covered by your authorization.
 
 ```bash
 sudo ./start.sh \

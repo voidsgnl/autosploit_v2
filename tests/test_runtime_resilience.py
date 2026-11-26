@@ -49,6 +49,31 @@ class RuntimeResilienceTests(unittest.TestCase):
         self.assertEqual(results, {})
         self.assertTrue(any("invalid or incomplete XML" in message for message in messages))
 
+    def test_valid_empty_discovery_marks_host_without_response(self) -> None:
+        xml = '<?xml version="1.0"?><nmaprun></nmaprun>'
+
+        def no_hosts(_cmd: list[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=["nmap"], returncode=0, stdout=xml, stderr="")
+
+        scanner = IterativeNmapScanner(runner=no_hosts)
+        messages: list[str] = []
+        results = scanner.run_pipeline(["192.0.2.15"], on_progress=messages.append)
+
+        self.assertEqual(results["192.0.2.15"].reachability, "no_response")
+        self.assertTrue(any("Discovery completed in" in message for message in messages))
+        self.assertTrue(any("Deep probing and follow-ups completed in" in message for message in messages))
+
+    def test_down_host_is_reported_as_down(self) -> None:
+        xml = '''<nmaprun><host><status state="down"/><address addr="192.0.2.16" addrtype="ipv4"/></host></nmaprun>'''
+
+        def down_host(_cmd: list[str], _timeout: int) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=["nmap"], returncode=0, stdout=xml, stderr="")
+
+        scanner = IterativeNmapScanner(runner=down_host)
+        results = scanner.run_pipeline(["192.0.2.16"])
+
+        self.assertEqual(results["192.0.2.16"].reachability, "down")
+
 
 if __name__ == "__main__":
     unittest.main()

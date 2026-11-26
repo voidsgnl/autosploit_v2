@@ -114,14 +114,14 @@ def stage1_discovery(n_targets: int) -> Generator[tuple[Progress, object], None,
     prog = _spinner_progress()
     with prog:
         task = prog.add_task(
-            f"[1/4] Host discovery ({n_targets} target(s))",
+            f"[1–2/4] Nmap discovery and service probing ({n_targets} target(s))",
             total=None,
             detail="initializing",
         )
         try:
             yield prog, task  # type: ignore[misc]
         finally:
-            prog.update(task, description="[1/4] Host discovery", detail="done")
+            prog.update(task, description="[1–2/4] Nmap scanning", detail="done")
 
 
 @contextmanager
@@ -194,9 +194,28 @@ def print_intel_table(targets: list) -> None:  # type: ignore[type-arg]
     for host in targets:
         hostname_str = f" ({host.hostname})" if getattr(host, "hostname", "") else ""
         host_label = f"{host.ip}{hostname_str}"
-        services = getattr(host, "services", None) or list(host.ports.values())
+        services = [svc for svc in host.ports.values() if svc.state == "open"]
         if not services:
-            table.add_row(host_label, "-", Text("(no open services)", style="dim"), "", "-")
+            known_ports = sorted(
+                host.ports.values(), key=lambda svc: (svc.port, svc.protocol)
+            )
+            if known_ports:
+                for idx, svc in enumerate(known_ports):
+                    table.add_row(
+                        host_label if idx == 0 else "",
+                        f"{svc.port}/{svc.protocol}",
+                        Text(svc.state, style="dim"),
+                        "",
+                        "-",
+                    )
+            else:
+                reachability = getattr(host, "reachability", "unknown")
+                message = {
+                    "up": "host responded; no open ports found",
+                    "down": "Nmap reports host is down",
+                    "no_response": "no response; host may be down or filtered",
+                }.get(reachability, "no open services reported")
+                table.add_row(host_label, "-", Text(message, style="dim"), "", "-")
             continue
         for idx, svc in enumerate(services):
             port_str = f"{svc.port}/{getattr(svc, 'protocol', 'tcp')}"
@@ -223,16 +242,12 @@ def print_candidates_table(candidates: list) -> None:  # type: ignore[type-arg]
         header_style="bold cyan",
         border_style="dim white",
         row_styles=["", "dim"],
-        expand=False,
+        expand=True,
     )
-    table.add_column("Match score", justify="right", no_wrap=True)
-    table.add_column("Target", style="bold white", no_wrap=True)
-    table.add_column("Module", style="bright_white")
-    table.add_column("CVEs", style="cve")
-    table.add_column("Version", style="dim white", no_wrap=True)
-    table.add_column("Type", style="cyan", no_wrap=True)
-    table.add_column("Check method", style="green", no_wrap=True)
-    table.add_column("Prerequisites", style="yellow")
+    table.add_column("Score", justify="right", width=7, no_wrap=True)
+    table.add_column("Target", style="bold white", width=22, no_wrap=True)
+    table.add_column("Metasploit module", style="bright_white", ratio=2)
+    table.add_column("Match evidence and module notes", ratio=3)
 
     for cand in candidates:
         score = cand.score
@@ -243,7 +258,8 @@ def print_candidates_table(candidates: list) -> None:  # type: ignore[type-arg]
         else:
             score_text = Text(f"• {score:.1f}", style="score.low")
         target_str = f"{cand.target_ip}:{cand.port}/{cand.protocol}"
-        cves = ", ".join(getattr(cand, "matched_cves", None) or getattr(cand, "cves", None) or []) or "-"
+        cves = ", ".join(getattr(cand, "matched_cves", None) or getattr(cand, "cves", None) or []) or "none"
+        module_cves = ", ".join(getattr(cand, "module_cves", []) or []) or "none"
         version_status = getattr(cand, "version_status", "unknown")
         version_label = {
             "affected": "affected",
@@ -251,12 +267,31 @@ def print_candidates_table(candidates: list) -> None:  # type: ignore[type-arg]
             "unknown": "unconfirmed",
         }.get(version_status, "unconfirmed")
         module_type = getattr(cand, "module_type", "unknown") or "unknown"
-        prerequisites = "; ".join(getattr(cand, "prerequisites", []) or []) or "-"
+        module_scope = getattr(cand, "module_scope", "unknown") or "unknown"
+        module_rank = getattr(cand, "module_rank", "unknown") or "unknown"
+        side_effects = ", ".join(getattr(cand, "side_effects", []) or []) or "unknown"
         check_support = getattr(cand, "check_support", "unknown") or "unknown"
-        check_label = {"supported": "explicit", "unsupported": "unsupported", "unknown": "unknown"}.get(check_support, "unknown")
-        table.add_row(score_text, target_str, cand.module, cves, version_label, module_type, check_label, prerequisites)
+        reasons = "; ".join(getattr(cand, "reasons", []) or []) or "No match reasons recorded"
+        target_names = ", ".join(getattr(cand, "target_names", []) or []) or "not listed"
+        default_target = getattr(cand, "default_target", None)
+        target_detail = f"; target names: {target_names}"
+        if default_target is not None:
+            target_detail += f"; default target ID: {default_target}"
+        detail = (
+            f"{reasons}\nTarget CVEs: {cves}; module CVE refs: {module_cves}; "
+            f"version: {version_label}\n"
+            f"MSF category: {module_type}; scope: {module_scope}; rank: {module_rank}; "
+            f"check: {check_support}; side effects: {side_effects}{target_detail}"
+        )
+        table.add_row(
+            score_text, target_str, cand.module, detail,
+        )
 
     console.print(table)
+    console.print(
+        "[dim]Scope describes the module: remote targets a network service; local needs an existing session. "
+        "The target can still be 127.0.0.1. Category (exploit, auxiliary, etc.) is a separate field.[/dim]"
+    )
 
 
 def print_verdicts_table(verdicts: list) -> None:  # type: ignore[type-arg]

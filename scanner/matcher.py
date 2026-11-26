@@ -403,7 +403,7 @@ PRODUCT_EXCLUSIVE_TOKENS: frozenset[str] = frozenset({
     "paloalto", "pulse", "mikrotik", "ubiquiti", "unifi", "hikvision",
     "dahua", "ivanti", "zoho", "manageengine", "solarwinds", "cassandra",
     "couchbase", "memcached", "redis", "elasticsearch", "opensearch",
-    "yassl",
+    "yassl", "rocketmq", "roller", "jetspeed",
 })
 
 GENERIC_PRODUCT_PATTERNS: tuple[str, ...] = (
@@ -727,6 +727,11 @@ def _infer_os_from_services(target: HostTarget) -> str:
         for svc in target.ports.values()
     ).lower()
 
+    # BSD names are explicit OS fingerprints; generic SSH/OpenSSH product
+    # strings should not outweigh them in the score-based fallback below.
+    if any(signal in all_text for signal in bsd_signals):
+        return "bsd"
+
     scores = {
         "bsd": sum(1 for s in bsd_signals if s in all_text),
         "linux": sum(1 for s in linux_signals if s in all_text),
@@ -756,12 +761,12 @@ def _token_in_mod(token: str, mod_lower: str, mod_parts: frozenset[str] | None =
     return token in parts
 
 
-def _multi_token_hit(
+def _matching_module_tokens(
     match_tokens: Iterable[str],
     mod_lower: str,
     mod_parts: frozenset[str],
-) -> int:
-    return sum(1 for tok in match_tokens if _token_in_mod(tok, mod_lower, mod_parts))
+) -> list[str]:
+    return sorted(tok for tok in match_tokens if _token_in_mod(tok, mod_lower, mod_parts))
 
 
 def _tokens_from_text(text: str, min_len: int = 3) -> set[str]:
@@ -1065,7 +1070,7 @@ class StrictCandidateMatcher:
             "windows", "win", "win32", "win64", "osx", "macos", "darwin",
         }
         compatible = known_platforms.get(profile.os_key, set())
-        if compatible and recognized and not (declared_platforms & compatible) and not has_cve:
+        if compatible and recognized and not (declared_platforms & compatible):
             self._dbg_reject(ctx.module, "platform metadata incompatible")
             return False
 
@@ -1080,12 +1085,12 @@ class StrictCandidateMatcher:
             if target.architecture and target.architecture_accuracy >= 80
             else ""
         )
-        if host_arch and declared_arches and host_arch not in declared_arches and not has_cve:
+        if host_arch and declared_arches and host_arch not in declared_arches:
             self._dbg_reject(ctx.module, "architecture incompatible")
             return False
 
         # 7. OS path-prefix blocklist
-        if profile.blocked_prefixes and not has_cve:
+        if profile.blocked_prefixes:
             if any(ctx.mod_lower.startswith(p) for p in profile.blocked_prefixes):
                 self._dbg_reject(ctx.module, "OS path prefix blocklisted")
                 return False
@@ -1163,10 +1168,24 @@ class StrictCandidateMatcher:
             if not self._passes_hard_guards(target, svc, profile, ctx):
                 continue
 
-            token_hit_count = _multi_token_hit(profile.match_tokens, mod_lower, mod_parts)
-            clue_hit_count = _multi_token_hit(profile.clue_tokens, mod_lower, mod_parts)
-            product_hit = bool(token_hit_count > 0 or (profile.match_tokens & profile.cpe_tokens))
-            clue_hit = bool(clue_hit_count > 0 or (profile.clue_tokens & profile.cpe_tokens))
+            product_hit_tokens = _matching_module_tokens(
+                profile.match_tokens, mod_lower, mod_parts,
+            )
+            clue_hit_tokens = _matching_module_tokens(
+                profile.clue_tokens, mod_lower, mod_parts,
+            )
+            token_hit_count = len(product_hit_tokens)
+            clue_hit_count = len(clue_hit_tokens)
+            module_cpes = [
+                cpe for cpe in (svc.cpe or [])
+                if any(
+                    len(token) >= 3
+                    and _token_in_mod(token, ctx.mod_lower, ctx.mod_parts)
+                    for token in self._cpe_product_tokens([cpe])
+                )
+            ]
+            product_hit = bool(token_hit_count > 0 or module_cpes)
+            clue_hit = bool(clue_hit_count > 0)
             family_hit = bool(
                 profile.family_tokens
                 and (
@@ -1209,16 +1228,12 @@ class StrictCandidateMatcher:
                 )
             elif clue_hit:
                 ctx.score += 20.0 + min(max(clue_hit_count - 1, 0) * 5.0, 10.0)
-                ctx.reasons.append(f"Clue/NSE aligned ({clue_hit_count} token(s))")
+                ctx.reasons.append(f"Clue/NSE tokens aligned: {', '.join(clue_hit_tokens)}")
             elif family_hit:
                 ctx.score += 20.0
                 ctx.reasons.append(f"Service family '{svc.family.value}' aligned")
 
-            for cpe in (svc.cpe or []):
-                cpe_lower = cpe.lower()
-                for tok in profile.all_tokens | profile.cpe_tokens:
-                    if tok and tok in cpe_lower and cpe not in ctx.matched_cpes:
-                        ctx.matched_cpes.append(cpe)
+            ctx.matched_cpes.extend(module_cpes)
             if ctx.matched_cpes:
                 ctx.score += 10.0
                 ctx.reasons.append(f"CPE evidence: {ctx.matched_cpes[0]}")
@@ -1282,18 +1297,49 @@ class StrictCandidateMatcher:
                 protocol=svc.protocol,
                 score=round(ctx.score, 2),
                 matched_cves=ctx.matched_cves,
+                module_cves=sorted(set(
+                    self._extract_module_cves(ctx.module)
+                    + [
+                        str(cve).upper()
+                        for cve in (mod_meta.get("cves") or [])
+                        if CVE_RE.fullmatch(str(cve))
+                    ]
+                )),
                 matched_cpes=ctx.matched_cpes,
                 matched_product=svc.product or svc.service_name,
                 matched_version=ctx.version_matched,
                 version_status=ctx.version_status,
                 module_type=module_type or "unknown",
+                module_scope=(
+                    str(mod_meta.get("module_scope") or "")
+                    or (module_type if module_type in {"remote", "local"} else "unknown")
+                ),
+                module_rank=str(mod_meta.get("rank") or "unknown"),
+                target_names=list(mod_meta.get("targets") or []),
+                default_target=mod_meta.get("default_target"),
+                side_effects=list(mod_meta.get("side_effects") or []),
+                stability=list(mod_meta.get("stability") or []),
+                reliability=list(mod_meta.get("reliability") or []),
                 supports_check=ctx.check_support == "supported",
                 check_support=ctx.check_support,
                 reasons=ctx.reasons,
                 prerequisites=ctx.prerequisites,
             ))
 
-        candidates.sort(key=lambda c: (-c.score, c.module))
+        rank_order = {
+            "excellent": 0,
+            "great": 1,
+            "good": 2,
+            "normal": 3,
+            "average": 4,
+            "low": 5,
+            "manual": 6,
+        }
+        candidates.sort(key=lambda c: (
+            -c.score,
+            rank_order.get(c.module_rank.lower(), 7),
+            c.module,
+        ))
         return candidates[: self.max_candidates_per_port]
 
     def match_targets(

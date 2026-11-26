@@ -42,9 +42,19 @@ def classify_service_family(port: int, protocol: str, service_name: str, product
         return ServiceFamily.DATABASE
     if "ftp" in text or (proto == "tcp" and port in (21, 990)):
         return ServiceFamily.FTP
-    if any(k in text for k in ("smtp", "smtps", "imap", "imaps", "pop3", "pop3s")):
+    if any(k in text for k in ("smtp", "smtps", "imap", "imaps", "pop3", "pop3s")) or (
+        proto == "tcp" and port in (25, 110, 143, 465, 587, 993, 995, 2525)
+    ):
         return ServiceFamily.MAIL
-    if any(k in text for k in ("rdp", "ms-wbt-server", "vnc", "telnet")):
+    if "ldap" in text or (proto == "tcp" and port in (389, 636, 3268, 3269)):
+        return ServiceFamily.LDAP
+    if "dns" in text or service_name.lower() in ("domain", "mdns") or port in (53, 5353):
+        return ServiceFamily.DNS
+    if "ntp" in text or (proto == "udp" and port == 123):
+        return ServiceFamily.NTP
+    if any(k in text for k in ("rdp", "ms-wbt-server", "vnc", "telnet")) or (
+        proto == "tcp" and port == 3389
+    ):
         return ServiceFamily.REMOTE_ACCESS
     if proto == "tcp" and port in WEB_PORTS:
         return ServiceFamily.WEB
@@ -198,18 +208,9 @@ class ClueEngine:
         ).lower()
 
         if svc.family == ServiceFamily.WEB:
+            # HTTP method information helps characterize reachable web surfaces.
             scripts.append("http-methods")
-            # http-enum is a brute-force enumerator; run it only when we have
-            # positive evidence of an app behind the port (CE5).
-            has_title = any(cl.kind == "http_title" for cl in svc.clues)
-            non_default_product = (
-                svc.product
-                and svc.product.lower() not in (
-                    "http", "httpd", "nginx", "apache httpd",
-                    "microsoft httpapi", "lighttpd",
-                )
-            )
-            if has_title or non_default_product or "wordpress" in combined:
+            if "wordpress" in combined:
                 scripts.append("http-enum")
             if svc.port == 443 or "https" in combined or "ssl" in combined:
                 scripts.append("ssl-enum-ciphers")
@@ -229,6 +230,23 @@ class ClueEngine:
         elif svc.family == ServiceFamily.FTP:
             scripts.append("ftp-anon")
             scripts.append("ftp-syst")
+        elif svc.family == ServiceFamily.MAIL:
+            if any(token in combined for token in ("smtp", "smtps")) or svc.port in (25, 465, 587, 2525):
+                scripts.append("smtp-commands")
+            elif "imap" in combined or svc.port in (143, 993):
+                scripts.append("imap-capabilities")
+            elif "pop3" in combined or svc.port in (110, 995):
+                scripts.append("pop3-capabilities")
+        elif svc.family == ServiceFamily.DNS:
+            scripts.append("dns-nsid")
+        elif svc.family == ServiceFamily.LDAP:
+            scripts.append("ldap-rootdse")
+        elif svc.family == ServiceFamily.NTP:
+            scripts.append("ntp-info")
+        elif svc.family == ServiceFamily.REMOTE_ACCESS and (
+            "rdp" in combined or svc.port == 3389
+        ):
+            scripts.append("rdp-enum-encryption")
 
         return list(dict.fromkeys(scripts))
 

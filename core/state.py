@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,6 +67,7 @@ class RunSessionState:
         for ip, target in self.targets.items():
             serialized[ip] = {
                 "ip": target.ip,
+                "reachability": target.reachability,
                 "hostname": target.hostname,
                 "os_name": target.os_name,
                 "os_accuracy": target.os_accuracy,
@@ -136,6 +138,21 @@ class RunSessionState:
         tmp = report_file.with_suffix(".json.tmp")
         tmp.write_text(payload, encoding="utf-8")
         tmp.replace(report_file)
+        pdf_file = report_file.with_suffix(".pdf")
+        pdf_tmp = pdf_file.with_suffix(".pdf.tmp")
+        try:
+            from core.pdf_report import write_pdf_report
+
+            write_pdf_report(self, pdf_tmp)
+            pdf_tmp.replace(pdf_file)
+        except Exception as exc:
+            pdf_tmp.unlink(missing_ok=True)
+            warnings.warn(
+                f"Could not create the PDF report ({exc}); the JSON report was saved. "
+                "Install project dependencies to enable PDF reports.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         return report_file
 
 

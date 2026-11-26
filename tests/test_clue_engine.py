@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from core.models import HostTarget, PortService, ServiceFamily
+from core.models import Clue, HostTarget, PortService, ServiceFamily
 from scanner.clue_engine import ClueEngine, classify_service_family, extract_cves_from_text
 
 
@@ -46,6 +46,32 @@ class ClueEngineTests(unittest.TestCase):
         svc.follow_up_ran = True
         second = self.engine.follow_up_scripts_for_port(svc)
         self.assertEqual(second, [])
+
+    def test_http_title_does_not_trigger_general_directory_enumeration(self) -> None:
+        apache = PortService(
+            port=80, protocol="tcp", service_name="http",
+            product="Apache httpd", family=ServiceFamily.WEB,
+        )
+        apache.add_clue(Clue(source="nmap", kind="http_title", value="Apache default page"))
+        scripts = self.engine.follow_up_scripts_for_port(apache)
+        self.assertIn("http-methods", scripts)
+        self.assertNotIn("http-enum", scripts)
+
+        wordpress = PortService(
+            port=8080, protocol="tcp", service_name="http",
+            product="WordPress", family=ServiceFamily.WEB,
+        )
+        scripts = self.engine.follow_up_scripts_for_port(wordpress)
+        self.assertIn("http-enum", scripts)
+        self.assertIn("http-wordpress-enum", scripts)
+
+    def test_https_follow_up_includes_cipher_enumeration(self) -> None:
+        https = PortService(
+            port=443, protocol="tcp", service_name="https",
+            product="nginx", family=ServiceFamily.WEB,
+        )
+        scripts = self.engine.follow_up_scripts_for_port(https)
+        self.assertIn("ssl-enum-ciphers", scripts)
 
     def test_extract_cves_deduplicates_and_normalizes(self) -> None:
         raw = "Found cve-2017-0144 and CVE-2017-0144 plus CVE-2021-44228."

@@ -178,6 +178,75 @@ class MatcherTests(unittest.TestCase):
         ranked = self.matcher.match_port(target, svc, modules)
         self.assertEqual(ranked, [])
 
+    def test_service_cpe_is_not_credited_to_unrelated_modules(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(80, "tcp")
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.66"
+        svc.cpe = ["cpe:/a:apache:http_server:2.4.66"]
+        svc.family = ServiceFamily.WEB
+        unrelated = [
+            "exploit/irix/lpd/tagprinter_exec",
+            "exploit/linux/fileformat/unrar_cve_2022_30333",
+            "exploit/linux/http/accellion_fta_getstatus_oauth",
+            "exploit/multi/http/apache_rocketmq_update_config",
+            "exploit/multi/http/apache_roller_ognl_injection",
+            "exploit/multi/http/apache_jetspeed_file_upload",
+        ]
+
+        self.assertEqual(self.matcher.match_port(target, svc, unrelated), [])
+
+        matched = self.matcher.match_port(
+            target,
+            svc,
+            ["exploit/multi/http/apache_normalize_path_rce"],
+            module_metadata={
+                "exploit/multi/http/apache_normalize_path_rce": {
+                    "cves": ["CVE-2021-41773"],
+                },
+            },
+        )
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0].matched_cpes, svc.cpe)
+        self.assertEqual(matched[0].matched_cves, [])
+        self.assertEqual(matched[0].module_cves, ["CVE-2021-41773"])
+        self.assertTrue(any("CPE evidence" in reason for reason in matched[0].reasons))
+
+    def test_clue_match_reports_the_specific_tokens_that_matched(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(80, "tcp")
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.family = ServiceFamily.WEB
+        svc.add_clue(Clue(
+            source="nmap", kind="http_title", value="Struts2 Content-Type demo",
+        ))
+
+        ranked = self.matcher.match_port(
+            target, svc, ["exploit/multi/http/struts2_content_type_ognl"]
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertTrue(any(
+            "Clue/NSE tokens aligned:" in reason and "struts2" in reason
+            for reason in ranked[0].reasons
+        ))
+
+    def test_service_cpe_does_not_create_clue_hits_for_other_products(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(8081, "tcp")
+        svc.service_name = "http"
+        svc.product = "Golang net/http server"
+        svc.cpe = ["cpe:/a:golang:go"]
+        svc.family = ServiceFamily.WEB
+
+        self.assertEqual(
+            self.matcher.match_port(
+                target, svc, ["exploit/multi/http/struts2_content_type_ognl"]
+            ),
+            [],
+        )
+
     def test_database_subtype_and_linux_platform_isolation(self) -> None:
         target = HostTarget(ip="127.0.0.1", os_name="Linux", os_accuracy=95)
         pg_svc = target.get_or_create_port(5432, "tcp")
@@ -205,8 +274,8 @@ class MatcherTests(unittest.TestCase):
         svc.product = "OpenSSH"
         svc.family = ServiceFamily.SSH
 
-        bsd_module = "exploit/freebsd/ssh/openssh_example"
-        linux_module = "exploit/linux/ssh/openssh_example"
+        bsd_module = "exploit/freebsd/ssh/openssh_variant"
+        linux_module = "exploit/linux/ssh/openssh_variant"
         ranked = self.matcher.match_port(
             target,
             svc,
@@ -226,8 +295,8 @@ class MatcherTests(unittest.TestCase):
         svc.extrainfo = "FreeBSD"
         svc.family = ServiceFamily.SSH
 
-        bsd_module = "exploit/freebsd/ssh/openssh_example"
-        linux_module = "exploit/linux/ssh/openssh_example"
+        bsd_module = "exploit/freebsd/ssh/openssh_variant"
+        linux_module = "exploit/linux/ssh/openssh_variant"
         ranked = self.matcher.match_port(
             target,
             svc,
@@ -249,8 +318,8 @@ class MatcherTests(unittest.TestCase):
         svc.service_name = "http"
         svc.product = "Apache httpd"
         svc.family = ServiceFamily.WEB
-        x86_module = "exploit/multi/http/apache_example_x86"
-        x64_module = "exploit/multi/http/apache_example_x64"
+        x86_module = "exploit/multi/http/apache_variant_x86"
+        x64_module = "exploit/multi/http/apache_variant_x64"
 
         ranked = self.matcher.match_port(
             target,
@@ -273,8 +342,8 @@ class MatcherTests(unittest.TestCase):
         svc.service_name = "http"
         svc.product = "Apache httpd"
         svc.family = ServiceFamily.WEB
-        x86_module = "exploit/multi/http/apache_example_x86"
-        x64_module = "exploit/multi/http/apache_example_x64"
+        x86_module = "exploit/multi/http/apache_variant_x86"
+        x64_module = "exploit/multi/http/apache_variant_x64"
 
         ranked = self.matcher.match_port(
             target,

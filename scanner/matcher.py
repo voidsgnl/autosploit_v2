@@ -31,6 +31,12 @@ CLUE_NSE_SCRIPTS: frozenset[str] = frozenset({
     "ssl-cert",
 })
 
+NON_SSH_NOISE_TOKENS: frozenset[str] = frozenset({
+    "firefox", "chrome", "safari", "browser",
+    "lp", "lpd", "cups", "printer",
+    "wordpress", "drupal", "joomla", "phpmyadmin",
+})
+
 # ── Platform OS -> blocked module path prefixes ───────────────────────────────
 PLATFORM_PREFIX_BLOCKLIST: dict[str, tuple[str, ...]] = {
     "linux": (
@@ -244,8 +250,6 @@ def _version_in_nvd_ranges(
     ranges = nvd_record.get("version_ranges") or []
     exact_cpes = nvd_record.get("cpes") or []
 
-    # Exact-version CPE matches are direct evidence, but only for the same
-    # vendor/product identity when service CPEs are available.
     for cpe in exact_cpes:
         identity = _cpe23_identity(str(cpe))
         if not identity:
@@ -265,8 +269,6 @@ def _version_in_nvd_ranges(
         if service_ids and criteria not in service_ids:
             continue
         if not service_ids:
-            # Without a service CPE, do not infer a product match from a
-            # version number alone.
             continue
 
         start_inc = _parse_version_tuple(str(bounds.get("versionStartIncluding") or ""))
@@ -389,8 +391,6 @@ def _infer_os_from_services(target: HostTarget) -> str:
     windows_hits = sum(1 for s in windows_signals if s in all_text)
     macos_hits = sum(1 for s in macos_signals if s in all_text)
 
-    # BSD fingerprints often include OpenSSH/SSH, which are also counted as
-    # generic Linux signals. An explicit BSD product/OS marker takes priority.
     if bsd_hits:
         return "bsd"
     if linux_hits > windows_hits and linux_hits > macos_hits:
@@ -424,8 +424,6 @@ def _multi_token_hit(match_tokens: set[str], mod_lower: str) -> int:
 def _extract_clue_tokens(target: HostTarget, svc: PortService) -> set[str]:
     """Extract normalized tokens from port/host clues and NSE script outputs."""
     tokens: set[str] = set()
-    # Only port-level clues are safe for this service. Host-level clues are
-    # excluded to prevent evidence from one service contaminating another.
     for clue in svc.clues:
         if clue.kind not in CLUE_TOKEN_KINDS or not clue.value:
             continue
@@ -487,8 +485,6 @@ class StrictCandidateMatcher:
 
         nvd_map = nvd_by_cve or {}
         metadata_map = module_metadata or {}
-        # Host-wide CVEs are not assigned to every port. Only use CVEs
-        # explicitly associated with this service.
         svc_cves = set(
             [c.upper() for c in svc.nse_cves]
             + [cl.value.upper() for cl in svc.clues if cl.kind == "cve"]
@@ -496,6 +492,8 @@ class StrictCandidateMatcher:
         product_raw = (svc.product or "").strip()
         service_raw = (svc.service_name or "").strip()
         product_norm = (product_raw or service_raw).lower()
+        svc_lower = f"{service_raw} {product_raw}".lower()
+        is_ssh_service = svc.family == ServiceFamily.SSH or "ssh" in svc_lower
 
         has_specific_identity = bool(
             product_raw or (service_raw and service_raw.lower() not in ("unknown", "tcpwrapped"))
@@ -537,13 +535,44 @@ class StrictCandidateMatcher:
                 continue
             mod_lower = mod.lower()
             mod_meta = metadata_map.get(mod, {})
+            module_type = str(mod_meta.get("module_type") or "").lower()
             mod_cves = sorted(set(self._extract_module_cves(mod)) | {
                 str(cve).upper() for cve in mod_meta.get("cves", [])
                 if CVE_RE.fullmatch(str(cve))
             })
 
-            # Explicit source metadata can rule out a platform mismatch. Unknown
-            # or dynamic platform declarations are deliberately not treated as proof.
+            # 3. CVE matching (evaluated early so explicit/NVD CVE hits can pass guards)
+            matched_cves = sorted(cve for cve in mod_cves if cve in svc_cves)
+            for cve in svc_cves:
+                if cve in matched_cves:
+                    continue
+                nvd_rec = nvd_map.get(cve)
+                if not nvd_rec:
+                    continue
+                desc_lower = str(nvd_rec.get("description") or "").lower()
+                nvd_cpe_tokens = self._cpe_product_tokens(nvd_rec.get("cpes") or [])
+                svc_product_matches_cve = (all_tokens and (all_tokens & nvd_cpe_tokens)) or (
+                    len(product_norm) >= 4 and product_norm in desc_lower
+                )
+                mod_references_cve_product = bool(
+                    nvd_cpe_tokens
+                    and any(_token_in_mod(tok, mod_lower) for tok in nvd_cpe_tokens)
+                )
+                if svc_product_matches_cve and mod_references_cve_product:
+                    matched_cves.append(cve)
+
+            # Skip example/test modules and session-dependent local exploits on port scans
+            if mod_lower.startswith("exploit/example/") and not matched_cves:
+                continue
+            if module_type == "local" and not matched_cves:
+                continue
+
+            if is_ssh_service and not matched_cves:
+                if any(_token_in_mod(tok, mod_lower) for tok in NON_SSH_NOISE_TOKENS):
+                    continue
+                if "/http/" in mod_lower or "/webapp/" in mod_lower:
+                    continue
+
             declared_platforms = {str(p).lower() for p in mod_meta.get("platforms", [])}
             known_platforms = {
                 "linux": {"linux", "unix"},
@@ -559,9 +588,6 @@ class StrictCandidateMatcher:
             if compatible and recognized and not (declared_platforms & compatible):
                 continue
 
-            # Architecture is enforced only when Nmap supplied a high-confidence
-            # OS-class architecture and the module has a static Arch declaration.
-            # Missing/dynamic declarations and weak host evidence remain unknown.
             declared_arches = {
                 _normalize_architecture(str(arch))
                 for arch in mod_meta.get("architectures", [])
@@ -582,27 +608,6 @@ class StrictCandidateMatcher:
             # 2. Product-exclusive token check (re-allowed only if a CVE matches)
             mod_exclusive = {t for t in PRODUCT_EXCLUSIVE_TOKENS if t in mod_lower}
             exclusive_mismatch = bool(mod_exclusive and not (mod_exclusive & svc_exclusive_tokens))
-
-            # 3. CVE matching
-            matched_cves = sorted(cve for cve in mod_cves if cve in svc_cves)
-            for cve in svc_cves:
-                if cve in matched_cves:
-                    continue
-                nvd_rec = nvd_map.get(cve)
-                if not nvd_rec:
-                    continue
-                desc_lower = str(nvd_rec.get("description") or "").lower()
-                nvd_cpe_tokens = self._cpe_product_tokens(nvd_rec.get("cpes") or [])
-                svc_product_matches_cve = (all_tokens and (all_tokens & nvd_cpe_tokens)) or (
-                    len(product_norm) >= 4 and product_norm in desc_lower
-                )
-                # Family-level similarity cannot associate a CVE with a module.
-                mod_references_cve_product = bool(
-                    nvd_cpe_tokens
-                    and any(_token_in_mod(tok, mod_lower) for tok in nvd_cpe_tokens)
-                )
-                if svc_product_matches_cve and mod_references_cve_product:
-                    matched_cves.append(cve)
 
             if exclusive_mismatch and not matched_cves:
                 continue
@@ -696,7 +701,6 @@ class StrictCandidateMatcher:
                 continue
 
             prerequisites: list[str] = []
-            module_type = str(mod_meta.get("module_type") or "").lower()
             check_support = str(mod_meta.get("check_support") or "unknown").lower()
             if check_support not in {"supported", "unsupported", "unknown"}:
                 check_support = "unknown"
@@ -735,10 +739,7 @@ class StrictCandidateMatcher:
             )
 
         candidates.sort(key=lambda c: (-c.score, c.module))
-        strict = candidates[: self.max_candidates_per_port]
-        # Family labels categorize services; they are not evidence of a
-        # module being compatible with a specific product or vulnerability.
-        return strict
+        return candidates[: self.max_candidates_per_port]
 
     def match_targets(
         self,
@@ -764,3 +765,4 @@ class StrictCandidateMatcher:
                     )
         all_candidates.sort(key=lambda c: (-c.score, c.target_ip, c.port, c.module))
         return all_candidates
+```[cite: 8]

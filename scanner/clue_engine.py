@@ -9,7 +9,14 @@ from core.models import Clue, HostTarget, PortService, ServiceFamily
 
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
-CPE_RE = re.compile(r"\bcpe:2\.3:[aho]:[^\s\"'<>]+", re.IGNORECASE)
+CPE_RE = re.compile(
+    r"\bcpe:(?:2\.3:[aho]|/[aho]):[^\s\"'<>]+",
+    re.IGNORECASE,
+)
+
+WEB_PORTS: frozenset[int] = frozenset({
+    80, 443, 8000, 8008, 8080, 8081, 8088, 8443, 8888, 9000, 9090, 9443, 10443,
+})
 
 
 def classify_service_family(port: int, protocol: str, service_name: str, product: str) -> ServiceFamily:
@@ -17,13 +24,21 @@ def classify_service_family(port: int, protocol: str, service_name: str, product
     text = f"{service_name} {product}".lower()
     proto = (protocol or "tcp").lower()
 
-    if any(k in text for k in ("http", "https", "apache", "nginx", "iis", "tomcat", "jetty", "lighttpd", "caddy")):
+    if any(k in text for k in (
+        "http", "https", "apache", "nginx", "iis", "tomcat", "jetty",
+        "lighttpd", "caddy",
+    )):
         return ServiceFamily.WEB
     if "ssh" in text or (proto == "tcp" and port == 22):
         return ServiceFamily.SSH
-    if any(k in text for k in ("smb", "netbios", "microsoft-ds", "samba")) or (proto == "tcp" and port in (139, 445)):
+    if any(k in text for k in ("smb", "netbios", "microsoft-ds", "samba")) or (
+        proto == "tcp" and port in (139, 445)
+    ):
         return ServiceFamily.SMB
-    if any(k in text for k in ("mysql", "mariadb", "postgresql", "postgres", "redis", "mongodb", "mssql", "oracle")):
+    if any(k in text for k in (
+        "mysql", "mariadb", "postgresql", "postgres", "redis", "mongodb",
+        "mssql", "oracle",
+    )):
         return ServiceFamily.DATABASE
     if "ftp" in text or (proto == "tcp" and port in (21, 990)):
         return ServiceFamily.FTP
@@ -31,7 +46,7 @@ def classify_service_family(port: int, protocol: str, service_name: str, product
         return ServiceFamily.MAIL
     if any(k in text for k in ("rdp", "ms-wbt-server", "vnc", "telnet")):
         return ServiceFamily.REMOTE_ACCESS
-    if proto == "tcp" and port in (80, 443, 8000, 8080, 8443):
+    if proto == "tcp" and port in WEB_PORTS:
         return ServiceFamily.WEB
     return ServiceFamily.OTHER
 
@@ -45,19 +60,29 @@ def extract_cves_from_text(text: str) -> list[str]:
 
 
 def extract_cpes_from_text(text: str) -> list[str]:
-    """Extract normalized unique CPE 2.3 strings from text or XML attributes."""
+    """Extract normalized unique CPE 2.2/2.3 strings, stripping trailing punctuation."""
     if not text:
         return []
-    found = [m.group(0).strip() for m in CPE_RE.finditer(text)]
+    found = [
+        m.group(0).strip().rstrip(".,;:)")
+        for m in CPE_RE.finditer(text)
+    ]
     return list(dict.fromkeys(found))
 
 
 class ClueEngine:
     """Turns raw scan/service attributes into normalized clues and follow-up scripts."""
 
-    def ingest_port_service(self, target: HostTarget, svc: PortService, source: str = "nmap_sv") -> PortService:
+    def ingest_port_service(
+        self,
+        target: HostTarget,
+        svc: PortService,
+        source: str = "nmap_sv",
+    ) -> PortService:
         """Normalize service family, extract clues, and record NSE CVEs."""
-        svc.family = classify_service_family(svc.port, svc.protocol, svc.service_name, svc.product)
+        svc.family = classify_service_family(
+            svc.port, svc.protocol, svc.service_name, svc.product
+        )
         svc.add_clue(
             Clue(
                 source=source,
@@ -89,22 +114,36 @@ class ClueEngine:
                 )
             )
 
+        # CPE de-dupe against stripped forms (CE4)
+        existing_cpes = {c.strip() for c in svc.cpe if c and c.strip()}
         for cpe in list(svc.cpe):
-            clean_cpe = cpe.strip()
-            if clean_cpe and clean_cpe not in svc.cpe:
+            clean_cpe = (cpe or "").strip()
+            if clean_cpe and clean_cpe not in existing_cpes:
                 svc.cpe.append(clean_cpe)
+                existing_cpes.add(clean_cpe)
             if clean_cpe:
-                svc.add_clue(Clue(source=source, kind="cpe", value=clean_cpe, confidence=0.9))
+                svc.add_clue(
+                    Clue(source=source, kind="cpe", value=clean_cpe, confidence=0.9)
+                )
 
         for script_id, output in (svc.nse_scripts or {}).items():
             text_out = str(output or "")
-            for cpe in extract_cpes_from_text(text_out):
-                if cpe not in svc.cpe:
-                    svc.cpe.append(cpe)
-                svc.add_clue(Clue(source="nmap_nse", kind="cpe", value=cpe, confidence=0.85, metadata={"script": script_id}))
 
-            cves = extract_cves_from_text(text_out)
-            for cve in cves:
+            for cpe in extract_cpes_from_text(text_out):
+                if cpe not in existing_cpes:
+                    svc.cpe.append(cpe)
+                    existing_cpes.add(cpe)
+                svc.add_clue(
+                    Clue(
+                        source="nmap_nse",
+                        kind="cpe",
+                        value=cpe,
+                        confidence=0.85,
+                        metadata={"script": script_id},
+                    )
+                )
+
+            for cve in extract_cves_from_text(text_out):
                 if cve not in svc.nse_cves:
                     svc.nse_cves.append(cve)
                 svc.add_clue(
@@ -118,16 +157,18 @@ class ClueEngine:
                 )
 
             if script_id == "http-title" and text_out.strip():
-                title_val = text_out.strip().splitlines()[0][:160]
-                svc.add_clue(
-                    Clue(
-                        source="nmap_nse",
-                        kind="http_title",
-                        value=title_val,
-                        confidence=0.75,
-                        metadata={"script": script_id},
+                first_line = text_out.strip().splitlines()[0]
+                title_val = re.sub(r"\s+", " ", first_line).strip()[:160]
+                if title_val:
+                    svc.add_clue(
+                        Clue(
+                            source="nmap_nse",
+                            kind="http_title",
+                            value=title_val,
+                            confidence=0.75,
+                            metadata={"script": script_id},
+                        )
                     )
-                )
 
         if target.os_name:
             target.clues.append(
@@ -135,7 +176,11 @@ class ClueEngine:
                     source=source,
                     kind="os",
                     value=target.os_name,
-                    confidence=min(0.95, max(0.5, target.os_accuracy / 100.0)) if target.os_accuracy else 0.7,
+                    confidence=(
+                        min(0.95, max(0.5, target.os_accuracy / 100.0))
+                        if target.os_accuracy
+                        else 0.7
+                    ),
                 )
             )
 
@@ -147,10 +192,27 @@ class ClueEngine:
             return []
 
         scripts: list[str] = []
-        combined = f"{svc.service_name} {svc.product} {svc.extrainfo} {' '.join(svc.nse_scripts.values())}".lower()
+        combined = (
+            f"{svc.service_name} {svc.product} {svc.extrainfo} "
+            f"{' '.join(svc.nse_scripts.values())}"
+        ).lower()
 
         if svc.family == ServiceFamily.WEB:
-            scripts.extend(["http-methods", "http-enum"])
+            scripts.append("http-methods")
+            # http-enum is a brute-force enumerator; run it only when we have
+            # positive evidence of an app behind the port (CE5).
+            has_title = any(cl.kind == "http_title" for cl in svc.clues)
+            non_default_product = (
+                svc.product
+                and svc.product.lower() not in (
+                    "http", "httpd", "nginx", "apache httpd",
+                    "microsoft httpapi", "lighttpd",
+                )
+            )
+            if has_title or non_default_product or "wordpress" in combined:
+                scripts.append("http-enum")
+            if svc.port == 443 or "https" in combined or "ssl" in combined:
+                scripts.append("ssl-enum-ciphers")
             if "wordpress" in combined:
                 scripts.append("http-wordpress-enum")
         elif svc.family == ServiceFamily.SMB:
@@ -166,24 +228,30 @@ class ClueEngine:
             scripts.append("ssh2-enum-algos")
         elif svc.family == ServiceFamily.FTP:
             scripts.append("ftp-anon")
+            scripts.append("ftp-syst")
 
         return list(dict.fromkeys(scripts))
 
     def collect_all_cves(self, targets: Iterable[HostTarget]) -> list[str]:
-        """Return deduplicated CVEs across all hosts, ports, and clues."""
-        found: list[str] = []
+        """Return deduplicated (case-insensitive) CVEs across all hosts, ports, and clues."""
+        seen: dict[str, str] = {}
+
+        def _add(raw: str) -> None:
+            if not raw:
+                return
+            key = str(raw).upper()
+            seen.setdefault(key, key)
+
         for target in targets:
             for cve in target.shodan_cves:
-                if cve not in found:
-                    found.append(cve)
+                _add(cve)
             for clue in target.clues:
-                if clue.kind == "cve" and clue.value not in found:
-                    found.append(clue.value)
+                if clue.kind == "cve":
+                    _add(clue.value)
             for svc in target.ports.values():
                 for cve in svc.nse_cves:
-                    if cve not in found:
-                        found.append(cve)
+                    _add(cve)
                 for clue in svc.clues:
-                    if clue.kind == "cve" and clue.value not in found:
-                        found.append(clue.value)
-        return found
+                    if clue.kind == "cve":
+                        _add(clue.value)
+        return list(seen.values())

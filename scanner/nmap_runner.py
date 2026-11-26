@@ -7,18 +7,19 @@ import subprocess
 from typing import Callable, Iterable
 from xml.etree import ElementTree
 
-from core.models import HostTarget, PortService
+from core.models import HostTarget, PortService, ServiceFamily
 from scanner.clue_engine import ClueEngine
 
 
-SAFE_SERVICE_SCRIPTS = (
+# Narrowing pass scripts. http-enum / ssl-enum-ciphers / ftp-syst are moved
+# to clue_engine follow-ups where they're gated on positive evidence.
+SAFE_SERVICE_SCRIPTS: tuple[str, ...] = (
     "banner",
     "http-title",
     "http-headers",
-    "ssl-cert",
     "ssh-hostkey",
-    "ftp-syst",
 )
+MAX_DEEP_PROBE_PORTS = 64
 
 ProgressCallback = Callable[[str], None]
 
@@ -38,7 +39,10 @@ def find_nmap_binary(custom_path: str = "") -> str:
     raise FileNotFoundError("nmap binary not found in PATH")
 
 
-def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None = None) -> dict[str, HostTarget]:
+def parse_nmap_xml(
+    xml_text: str,
+    existing_targets: dict[str, HostTarget] | None = None,
+) -> dict[str, HostTarget]:
     """Parse Nmap XML output into HostTarget and PortService models."""
     targets: dict[str, HostTarget] = dict(existing_targets or {})
     if not xml_text or not xml_text.strip():
@@ -48,6 +52,7 @@ def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None
         root = ElementTree.fromstring(xml_text)
     except ElementTree.ParseError:
         raise
+
     for host_el in root.findall("host"):
         status_el = host_el.find("status")
         if status_el is not None and status_el.get("state") == "down":
@@ -89,7 +94,9 @@ def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None
                 for osclass in osmatch.findall("osclass"):
                     arch = (osclass.get("arch") or "").strip().lower()
                     try:
-                        arch_acc = int(osclass.get("accuracy") or osmatch.get("accuracy") or "0")
+                        arch_acc = int(
+                            osclass.get("accuracy") or osmatch.get("accuracy") or "0"
+                        )
                     except ValueError:
                         arch_acc = 0
                     if arch and arch_acc > best_arch_acc:
@@ -99,10 +106,9 @@ def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None
             if best_name and best_acc >= target.os_accuracy:
                 target.os_name = best_name
                 target.os_accuracy = best_acc
-            # Architecture is only useful as a hard compatibility signal when
-            # Nmap's OS-class confidence is high. Keep weaker evidence for display
-            # and future analysis, but do not let it exclude modules.
-            if best_arch and best_arch_acc >= target.architecture_accuracy:
+            # Strictly greater so a later lower-confidence arch guess cannot
+            # regress a first-pass high-confidence value on ties.
+            if best_arch and best_arch_acc > target.architecture_accuracy:
                 target.architecture = best_arch
                 target.architecture_accuracy = best_arch_acc
 
@@ -120,12 +126,16 @@ def parse_nmap_xml(xml_text: str, existing_targets: dict[str, HostTarget] | None
                 continue
 
             state_el = port_el.find("state")
-            state = (state_el.get("state") or "unknown").lower() if state_el is not None else "unknown"
-            if state != "open":
-                continue
+            state = (
+                (state_el.get("state") or "unknown").lower()
+                if state_el is not None
+                else "unknown"
+            )
 
             svc = target.get_or_create_port(port_num, proto)
             svc.state = state
+            if state != "open":
+                continue
 
             service_el = port_el.find("service")
             if service_el is not None:
@@ -158,7 +168,9 @@ class IterativeNmapScanner:
         timeout: int = 300,
         runner: Callable[[list[str], int], subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
-        self.nmap_path = find_nmap_binary(nmap_path) if not runner else (nmap_path or "nmap")
+        self.nmap_path = (
+            find_nmap_binary(nmap_path) if not runner else (nmap_path or "nmap")
+        )
         self.clue_engine = clue_engine or ClueEngine()
         self.timeout = timeout
         self._runner = runner or self._default_run
@@ -220,7 +232,9 @@ class IterativeNmapScanner:
             return parse_nmap_xml(xml_text, existing_targets=existing_targets)
         except ElementTree.ParseError as exc:
             if on_progress:
-                on_progress(f"[!] {stage} returned invalid or incomplete XML ({exc}); skipping its results.")
+                on_progress(
+                    f"[!] {stage} returned invalid or incomplete XML ({exc}); skipping its results."
+                )
             return existing_targets if existing_targets is not None else {}
 
     def run_pipeline(
@@ -238,36 +252,34 @@ class IterativeNmapScanner:
             if on_progress:
                 on_progress(msg)
 
-        # Stage 1: Fast discovery & grouping
+        # ── Stage 1: discovery ────────────────────────────────────────────
         emit(f"[1/4] Discovering live hosts & open ports across {len(ips)} target(s)...")
         discovery_args = ["-T4", "--open"]
         if ports:
             discovery_args.extend(["-p", ports])
         else:
-            # Make the existing top-1000 default explicit. Nmap's -F is top 100.
             discovery_args.extend(["--top-ports", "1000"])
 
         disc_xml = self._run_xml(
-            ips,
-            discovery_args,
-            on_progress=on_progress,
-            stage="Host discovery",
+            ips, discovery_args,
+            on_progress=on_progress, stage="Host discovery",
         )
-        targets = self._parse_pass(disc_xml, on_progress=on_progress, stage="Host discovery")
+        targets = self._parse_pass(
+            disc_xml, on_progress=on_progress, stage="Host discovery",
+        )
 
         for target in targets.values():
             for svc in target.ports.values():
-                self.clue_engine.ingest_port_service(target, svc, source="nmap_discovery")
+                self.clue_engine.ingest_port_service(
+                    target, svc, source="nmap_discovery",
+                )
 
         open_count = sum(
-            1
-            for t in targets.values()
-            for s in t.ports.values()
-            if s.state == "open"
+            1 for t in targets.values() for s in t.ports.values() if s.state == "open"
         )
         emit(f"[1/4] Found {len(targets)} responsive host(s) with {open_count} open port(s).")
 
-        # Stage 2: Scoped targeted narrowing on open ports only
+        # ── Stage 2: narrowing + follow-ups ───────────────────────────────
         for ip, target in targets.items():
             open_ports = sorted(
                 {str(s.port) for s in target.ports.values() if s.state == "open"},
@@ -276,54 +288,96 @@ class IterativeNmapScanner:
             if not open_ports:
                 continue
 
+            if len(open_ports) > 200:
+                emit(f"[!] {ip}: {len(open_ports)} open ports — host likely "
+                     "firewalled/tarpitted; skipping deep-probe.")
+                continue
+
+            if len(open_ports) > MAX_DEEP_PROBE_PORTS:
+                emit(f"[2/4] {ip}: {len(open_ports)} open ports exceeds "
+                     f"MAX_DEEP_PROBE_PORTS={MAX_DEEP_PROBE_PORTS}; "
+                     f"deep-probing the first {MAX_DEEP_PROBE_PORTS} only.")
+                open_ports = open_ports[:MAX_DEEP_PROBE_PORTS]
+
+            # Mark previously-open ports as "unknown" so a dead port that
+            # Nmap omits from this pass (because of --open) gets reconciled.
+            # NOTE: iterate PortService objects, not int keys — target.ports
+            # is keyed by "port/protocol" strings, not by int.
+            prev_open_services = [
+                s for s in target.ports.values() if s.state == "open"
+            ]
+            for svc in prev_open_services:
+                svc.state = "unknown"
+
             port_csv = ",".join(open_ports)
             emit(f"[2/4] Deep-probing {ip} on open ports ({port_csv})...")
             narrow_xml = self._run_xml(
                 [ip],
                 [
-                    "-sV",
-                    "-O",
-                    "--osscan-guess",
-                    "-p",
-                    port_csv,
-                    "--script",
-                    ",".join(SAFE_SERVICE_SCRIPTS),
+                    "-sV", "-O", "--osscan-guess",
+                    "-p", port_csv,
+                    "--script", ",".join(SAFE_SERVICE_SCRIPTS),
                     "--open",
                 ],
                 on_progress=on_progress,
                 stage=f"Service/OS scan for {ip}",
             )
-            self._parse_pass(narrow_xml, existing_targets=targets, on_progress=on_progress, stage=f"Service/OS scan for {ip}")
+            self._parse_pass(
+                narrow_xml, existing_targets=targets,
+                on_progress=on_progress, stage=f"Service/OS scan for {ip}",
+            )
+
+            # Reconcile: ports that were scanned but didn't come back open
+            # are treated as closed/filtered going forward.
+            for svc in prev_open_services:
+                if svc.state == "unknown":
+                    svc.state = "closed"
 
             for svc in target.ports.values():
                 if svc.state == "open":
-                    self.clue_engine.ingest_port_service(target, svc, source="nmap_sv")
+                    self.clue_engine.ingest_port_service(
+                        target, svc, source="nmap_sv",
+                    )
 
-            # Follow-up pass scoped to ports that produced clues
-            for svc in list(target.ports.values()):
+            # ── Follow-up pass grouped by script set ─────────────────────
+            follow_groups: dict[tuple[str, ...], list[int]] = {}
+            for svc in target.ports.values():
                 if svc.state != "open" or svc.follow_up_ran:
                     continue
-                follow_scripts = self.clue_engine.follow_up_scripts_for_port(svc)
-                if not follow_scripts:
+                scripts = self.clue_engine.follow_up_scripts_for_port(svc)
+                if not scripts:
+                    svc.follow_up_ran = True
                     continue
-                svc.follow_up_ran = True
-                emit(f"[2/4] Clue follow-up on {ip}:{svc.port} ({svc.family.value}) -> {', '.join(follow_scripts)}")
+                key = tuple(sorted(scripts))
+                follow_groups.setdefault(key, []).append(svc.port)
+
+            for scripts_key, port_list in follow_groups.items():
+                script_csv = ",".join(scripts_key)
+                port_csv_f = ",".join(str(p) for p in sorted(port_list))
+                emit(f"[2/4] Clue follow-up on {ip}:{port_csv_f} -> {script_csv}")
                 fup_xml = self._run_xml(
                     [ip],
                     [
-                        "-sV",
-                        "-p",
-                        str(svc.port),
-                        "--script",
-                        ",".join(follow_scripts),
+                        "-sV", "-p", port_csv_f,
+                        "--script", script_csv,
                         "--open",
                     ],
                     on_progress=on_progress,
-                    stage=f"Clue follow-up {ip}:{svc.port}",
+                    stage=f"Clue follow-up {ip}:{port_csv_f}",
                 )
-                self._parse_pass(fup_xml, existing_targets=targets, on_progress=on_progress, stage=f"Clue follow-up {ip}:{svc.port}")
-                refreshed_svc = target.get_or_create_port(svc.port, svc.protocol)
-                refreshed_svc.follow_up_ran = True
-                self.clue_engine.ingest_port_service(target, refreshed_svc, source="followup")
+                self._parse_pass(
+                    fup_xml, existing_targets=targets,
+                    on_progress=on_progress, stage=f"Clue follow-up {ip}:{port_csv_f}",
+                )
+                for p in port_list:
+                    refreshed = target.get_or_create_port(p, "tcp")
+                    refreshed.follow_up_ran = True
+                    self.clue_engine.ingest_port_service(
+                        target, refreshed, source="followup",
+                    )
 
+        final_open = sum(
+            1 for t in targets.values() for s in t.ports.values() if s.state == "open"
+        )
+        emit(f"[4/4] Done: {len(targets)} host(s), {final_open} open port(s) with clues.")
         return targets

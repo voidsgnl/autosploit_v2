@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+import secrets
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,16 @@ from core.models import (
     HostTarget,
     PipelineConfig,
     VerificationVerdict,
+    _jsonify,
 )
+
+
+MAX_NSE_OUTPUT_IN_REPORT = 16384
+
+
+def _truncate(text: str, limit: int = MAX_NSE_OUTPUT_IN_REPORT) -> str:
+    s = str(text or "")
+    return s if len(s) <= limit else s[:limit] + "…"
 
 
 @dataclass
@@ -24,6 +34,7 @@ class RunSessionState:
     run_id: str
     started_at: str
     workspace: str
+    dry_run: bool = False
     targets: dict[str, HostTarget] = field(default_factory=dict)
     nvd_by_cve: dict[str, dict[str, Any]] = field(default_factory=dict)
     candidates: list[CandidateModule] = field(default_factory=list)
@@ -31,22 +42,38 @@ class RunSessionState:
     exploit_results: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
+    # ── mutators ───────────────────────────────────────────────────────────
     def record_error(self, message: str) -> None:
         if message and message not in self.errors:
             self.errors.append(message)
 
-    def to_report_dict(self) -> dict[str, Any]:
-        """Serialize session state into a clean JSON-compatible report structure."""
-        serialized_targets: dict[str, Any] = {}
+    def add_target(self, target: HostTarget) -> None:
+        if target.ip and target.ip not in self.targets:
+            self.targets[target.ip] = target
+
+    def add_candidate(self, candidate: CandidateModule) -> None:
+        self.candidates.append(candidate)
+
+    def add_verdict(self, verdict: VerificationVerdict) -> None:
+        self.verdicts.append(verdict)
+
+    def add_execution(self, result: dict[str, Any]) -> None:
+        self.exploit_results.append(result)
+
+    # ── serialization ──────────────────────────────────────────────────────
+    def _serialize_targets(self) -> dict[str, Any]:
+        serialized: dict[str, Any] = {}
         for ip, target in self.targets.items():
-            serialized_targets[ip] = {
+            serialized[ip] = {
                 "ip": target.ip,
                 "hostname": target.hostname,
                 "os_name": target.os_name,
                 "os_accuracy": target.os_accuracy,
+                "architecture": target.architecture,
+                "architecture_accuracy": target.architecture_accuracy,
                 "shodan_cves": list(target.shodan_cves),
                 "shodan_tags": list(target.shodan_tags),
-                "clues": [asdict(c) for c in target.clues],
+                "clues": [_jsonify(c.__dict__) for c in target.clues],
                 "ports": {
                     key: {
                         "port": svc.port,
@@ -58,61 +85,69 @@ class RunSessionState:
                         "version": svc.version,
                         "extrainfo": svc.extrainfo,
                         "cpe": list(svc.cpe),
-                        "nse_scripts": dict(svc.nse_scripts),
+                        "nse_scripts": {
+                            k: _truncate(v) for k, v in svc.nse_scripts.items()
+                        },
                         "nse_cves": list(svc.nse_cves),
                         "follow_up_ran": svc.follow_up_ran,
-                        "clues": [asdict(cl) for cl in svc.clues],
+                        "clues": [_jsonify(cl.__dict__) for cl in svc.clues],
                     }
                     for key, svc in target.ports.items()
                 },
             }
+        return serialized
 
-        serialized_verdicts = []
-        for v in self.verdicts:
-            serialized_verdicts.append(
-                {
-                    "status": v.status.value,
-                    "method": v.method,
-                    "confidence": v.confidence,
-                    "summary": v.summary,
-                    "evidence": list(v.evidence),
-                    "authorized_for_exploit": v.authorized_for_exploit,
-                    "candidate": asdict(v.candidate),
-                }
-            )
-
-        return {
+    def to_report_dict(self, include_nvd: bool = False) -> dict[str, Any]:
+        """Serialize session state into a clean JSON-compatible report structure."""
+        payload: dict[str, Any] = {
             "run_id": self.run_id,
             "started_at": self.started_at,
             "workspace": self.workspace,
-            "targets": serialized_targets,
-            "nvd_by_cve": self.nvd_by_cve,
-            "candidates": [asdict(c) for c in self.candidates],
-            "verdicts": serialized_verdicts,
-            "exploit_results": self.exploit_results,
+            "dry_run": self.dry_run,
+            "targets": self._serialize_targets(),
+            "candidates": [c.to_dict() for c in self.candidates],
+            "verdicts": [v.to_dict() for v in self.verdicts],
+            "exploit_results": [_jsonify(r) for r in self.exploit_results],
             "errors": list(self.errors),
         }
+        if include_nvd:
+            payload["nvd_by_cve"] = self.nvd_by_cve
+        return payload
 
-    def save_report(self, output_dir: str | Path) -> Path:
-        """Write JSON report to disk and return the resulting file path."""
+    def save_report(
+        self,
+        output_dir: str | Path,
+        include_nvd: bool = False,
+    ) -> Path:
+        """Write JSON report to disk atomically and return the resulting file path."""
         out_path = Path(output_dir).expanduser()
         out_path.mkdir(parents=True, exist_ok=True)
         report_file = out_path / f"report_{self.run_id}.json"
-        report_file.write_text(
-            json.dumps(self.to_report_dict(), indent=2, sort_keys=False),
-            encoding="utf-8",
+
+        # Collision guard (still possible if caller reuses a run_id)
+        if report_file.exists():
+            report_file = out_path / f"report_{self.run_id}_{secrets.token_hex(3)}.json"
+
+        payload = json.dumps(
+            self.to_report_dict(include_nvd=include_nvd),
+            indent=2,
+            sort_keys=False,
         )
+        tmp = report_file.with_suffix(".json.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        tmp.replace(report_file)
         return report_file
 
 
 def create_session_state(config: PipelineConfig) -> RunSessionState:
-    """Initialize a fresh run session with UTC timestamp and run identifier."""
+    """Initialize a fresh run session with UTC timestamp and collision-resistant run identifier."""
     now = datetime.now(timezone.utc)
-    run_id = now.strftime("%Y%m%dT%H%M%SZ")
+    run_id = now.strftime("%Y%m%dT%H%M%SZ") + "_" + secrets.token_hex(3)
     return RunSessionState(
         run_id=run_id,
         started_at=now.isoformat(),
         workspace=config.workspace or "default",
+        dry_run=config.dry_run,
     )
 
 
@@ -120,5 +155,5 @@ def resolve_output_dir(config: PipelineConfig) -> Path:
     """Resolve output artifact directory without interactive prompts."""
     if config.output_dir:
         return Path(config.output_dir).expanduser()
-    base = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
     return base / "autosploit_v2" / (config.workspace or "default")

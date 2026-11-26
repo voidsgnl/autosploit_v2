@@ -1,8 +1,11 @@
-"""Strict candidate matching and scoring against refined service clues and NVD records."""
+"""Strict candidate matching, normalization, and scoring against service clues and NVD data."""
 
 from __future__ import annotations
 
+import os
 import re
+from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Iterable
 
 from core.models import CandidateModule, HostTarget, PortService, ServiceFamily
@@ -10,9 +13,60 @@ from core.models import CandidateModule, HostTarget, PortService, ServiceFamily
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 VERSION_TOKEN_RE = re.compile(r"v?\d+(?:\.\d+){1,3}", re.IGNORECASE)
+SEGMENT_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+MODULE_PART_SPLIT_RE = re.compile(r"[/_.-]+")
+
+# Hard caps on attacker-controlled / vendor-controlled text we tokenize.
+MAX_CLUE_LEN = 65536
+MAX_NSE_LEN = 65536
 
 STOPWORDS: frozenset[str] = frozenset({
-    "server", "daemon", "service", "net", "http", "https", "www", "web", "unknown", "tcpwrapped",
+    "server",
+    "daemon",
+    "service",
+    "net",
+    "http",
+    "https",
+    "www",
+    "web",
+    "unknown",
+    "tcpwrapped",
+    "ssl",
+    "tls",
+    "tcp",
+    "udp",
+    "port",
+    "host",
+    "client",
+    "remote",
+    "local",
+    "module",
+    "exploit",
+    "auxiliary",
+    "scanner",
+    "login",
+    "version",
+    "release",
+    "build",
+    "linux",
+    "unix",
+    "windows",
+    "win32",
+    "win64",
+    "osx",
+    "macos",
+    "darwin",
+    "bsd",
+    "freebsd",
+    "openbsd",
+    "netbsd",
+    "debian",
+    "ubuntu",
+    "centos",
+    "fedora",
+    "rhel",
+    "alpine",
+    "kali",
 })
 
 CLUE_TOKEN_KINDS: frozenset[str] = frozenset({
@@ -29,15 +83,182 @@ CLUE_NSE_SCRIPTS: frozenset[str] = frozenset({
     "http-headers",
     "banner",
     "ssl-cert",
+    "ssh-hostkey",
+    "ftp-syst",
+})
+
+EXAMPLE_PATH_SEGMENTS: frozenset[str] = frozenset({
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "test",
+    "testing",
+    "mock",
+    "dummy",
+    "template",
 })
 
 NON_SSH_NOISE_TOKENS: frozenset[str] = frozenset({
-    "firefox", "chrome", "safari", "browser",
-    "lp", "lpd", "cups", "printer",
-    "wordpress", "drupal", "joomla", "phpmyadmin",
+    "firefox",
+    "chrome",
+    "chromium",
+    "safari",
+    "edge",
+    "opera",
+    "browser",
+    "lp",
+    "lpd",
+    "cups",
+    "printer",
+    "print",
+    "wordpress",
+    "drupal",
+    "joomla",
+    "magento",
+    "prestashop",
+    "phpmyadmin",
+    "roundcube",
+    "squirrelmail",
+    "unrar",
+    "rar",
+    "zip",
+    "tar",
+    "pdf",
+    "antivirus",
+    "escan",
+    "clamav",
+    "proftp",
+    "proftpd",
+    "vsftpd",
+    "pureftpd",
+    "wuftpd",
+    "filezilla",
 })
 
-# ── Platform OS -> blocked module path prefixes ───────────────────────────────
+# ── SSH token set (single source of truth) ──────────────────────────────────
+_SSH_TOKENS: tuple[str, ...] = (
+    "ssh",
+    "sshd",
+    "openssh",
+    "opensshd",
+    "libssh",
+    "libssh2",
+    "paramiko",
+    "dropbear",
+)
+
+SSH_ALLOWED_SEGMENTS: frozenset[str] = frozenset(_SSH_TOKENS) | frozenset({
+    "cve_2023_48795",
+    "cve_2024_6387",
+    "cve_2023_38408",
+    "terrapin",
+})
+
+# ── Per-family allowlist for high-confidence services ────────────────────────
+# When a service has a specific product identity (not generic) and no matched
+# CVE, the module path must contain one of these segments. WEB and OTHER are
+# intentionally absent — too heterogeneous for an allowlist.
+FAMILY_ALLOWED_SEGMENTS: dict[ServiceFamily, frozenset[str]] = {
+    ServiceFamily.SSH: SSH_ALLOWED_SEGMENTS,
+    ServiceFamily.SMB: frozenset({
+        "smb", "samba", "cifs", "netbios", "ms08_067", "ms17_010",
+        "eternalblue", "psexec", "smbghost", "cve_2020_0796", "bluekeep",
+    }),
+    ServiceFamily.FTP: frozenset({
+        "ftp", "vsftpd", "proftpd", "pureftpd", "pure-ftpd", "wuftpd",
+        "filezilla",
+    }),
+    ServiceFamily.MAIL: frozenset({
+        "smtp", "smtps", "imap", "imaps", "pop3", "pop3s", "exim",
+        "postfix", "dovecot", "sendmail", "roundcube", "squirrelmail",
+        "zimbra",
+    }),
+    ServiceFamily.REMOTE_ACCESS: frozenset({
+        "rdp", "vnc", "telnet", "winrm", "x11", "teamviewer", "anydesk",
+        "bluekeep", "cve_2019_0708",
+    }),
+    ServiceFamily.DATABASE: frozenset({
+        "mysql", "mariadb", "postgres", "postgresql", "pgsql", "redis",
+        "mongo", "mongodb", "mssql", "sqlserver", "oracle", "tns",
+    }),
+    ServiceFamily.DNS: frozenset({
+        "dns", "bind", "dnsmasq", "unbound", "named", "cve_2020_1350",
+    }),
+    ServiceFamily.SNMP: frozenset({
+        "snmp", "net_snmp", "cve_2017_6730", "cve_2002_0012",
+    }),
+    ServiceFamily.LDAP: frozenset({
+        "ldap", "openldap", "ad_ldap", "cve_2023_44487",
+    }),
+    ServiceFamily.NTP: frozenset({
+        "ntp", "ntpd", "chrony", "cve_2016_9316", "cve_2016_7439",
+        "cve_2016_7438", "cve_2016_7437", "cve_2016_7436",
+    }),
+}
+
+# Disallowed path segments per service family (when no explicit CVE matches)
+FAMILY_BLOCKED_SEGMENTS: dict[ServiceFamily, frozenset[str]] = {
+    ServiceFamily.SSH: frozenset({
+        "http", "https", "webapp", "ftp", "tftp", "smtp", "smtps", "imap",
+        "pop3", "smb", "netbios", "rdp", "vnc", "telnet", "winrm", "snmp",
+        "ldap", "dns", "mysql", "postgres", "postgresql", "redis", "mongo",
+        "mongodb", "mssql", "oracle", "antivirus", "fileformat", "browser",
+        "lp", "lpd", "cups",
+    }),
+    ServiceFamily.WEB: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "rdp", "vnc", "telnet",
+        "snmp", "mysql", "postgres", "postgresql", "redis", "mongo",
+        "mongodb", "mssql", "oracle", "antivirus",
+    }),
+    ServiceFamily.DATABASE: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "rdp", "vnc", "telnet",
+        "snmp", "browser", "antivirus", "fileformat",
+    }),
+    ServiceFamily.FTP: frozenset({
+        "ssh", "http", "https", "webapp", "smb", "netbios", "rdp", "vnc",
+        "telnet", "snmp", "mysql", "postgres", "postgresql", "redis",
+        "mongo", "mongodb", "browser", "antivirus", "fileformat",
+    }),
+    ServiceFamily.MAIL: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "rdp", "vnc", "telnet",
+        "snmp", "mysql", "postgres", "postgresql", "redis", "mongo",
+        "mongodb", "browser", "antivirus", "fileformat",
+    }),
+    ServiceFamily.SMB: frozenset({
+        "ssh", "ftp", "tftp", "rdp", "vnc", "telnet", "snmp", "mysql",
+        "postgres", "postgresql", "redis", "mongo", "mongodb", "browser",
+        "antivirus", "fileformat",
+    }),
+    ServiceFamily.REMOTE_ACCESS: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "snmp", "mysql",
+        "postgres", "postgresql", "redis", "mongo", "mongodb", "browser",
+        "antivirus", "fileformat",
+    }),
+    ServiceFamily.DNS: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "rdp", "vnc", "telnet",
+        "snmp", "mysql", "postgres", "postgresql", "redis", "mongo",
+        "mongodb", "mssql", "oracle", "browser", "antivirus", "fileformat",
+    }),
+    ServiceFamily.SNMP: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "rdp", "vnc", "telnet",
+        "ldap", "dns", "mysql", "postgres", "postgresql", "redis", "mongo",
+        "mongodb", "mssql", "oracle", "browser", "antivirus", "fileformat",
+    }),
+    ServiceFamily.LDAP: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "rdp", "vnc", "telnet",
+        "snmp", "dns", "mysql", "postgres", "postgresql", "redis", "mongo",
+        "mongodb", "mssql", "oracle", "browser", "antivirus", "fileformat",
+    }),
+    ServiceFamily.NTP: frozenset({
+        "ssh", "ftp", "tftp", "smb", "netbios", "rdp", "vnc", "telnet",
+        "snmp", "ldap", "dns", "mysql", "postgres", "postgresql", "redis",
+        "mongo", "mongodb", "mssql", "oracle", "browser", "antivirus",
+        "fileformat",
+    }),
+}
+
 PLATFORM_PREFIX_BLOCKLIST: dict[str, tuple[str, ...]] = {
     "linux": (
         "exploit/aix/",
@@ -50,6 +271,7 @@ PLATFORM_PREFIX_BLOCKLIST: dict[str, tuple[str, ...]] = {
         "exploit/android/",
         "exploit/solaris/",
         "exploit/windows/",
+        "exploit/hpux/",
     ),
     "windows": (
         "exploit/aix/",
@@ -62,6 +284,7 @@ PLATFORM_PREFIX_BLOCKLIST: dict[str, tuple[str, ...]] = {
         "exploit/android/",
         "exploit/solaris/",
         "exploit/linux/",
+        "exploit/hpux/",
     ),
     "osx": (
         "exploit/aix/",
@@ -74,6 +297,7 @@ PLATFORM_PREFIX_BLOCKLIST: dict[str, tuple[str, ...]] = {
         "exploit/solaris/",
         "exploit/windows/",
         "exploit/linux/",
+        "exploit/hpux/",
     ),
     "bsd": (
         "exploit/aix/",
@@ -83,20 +307,37 @@ PLATFORM_PREFIX_BLOCKLIST: dict[str, tuple[str, ...]] = {
         "exploit/osx/",
         "exploit/solaris/",
         "exploit/windows/",
+        "exploit/hpux/",
     ),
 }
 
-# ── Database sub-type discrimination ─────────────────────────────────────────
-DATABASE_SUBTYPES: dict[str, tuple[str, ...]] = {
-    "mysql":    ("mysql", "mariadb", "percona"),
-    "postgres": ("postgres", "postgresql", "pgsql"),
-    "redis":    ("redis",),
-    "mongo":    ("mongo", "mongodb"),
-    "mssql":    ("mssql", "sqlserver"),
-    "oracle":   ("oracle", "tns"),
+# Path-prefix → OS, used when module metadata doesn't declare a platform.
+PATH_PLATFORM: dict[str, str] = {
+    "exploit/linux/": "linux",
+    "exploit/unix/": "linux",
+    "exploit/windows/": "windows",
+    "exploit/osx/": "osx",
+    "exploit/freebsd/": "bsd",
+    "exploit/openbsd/": "bsd",
+    "exploit/netbsd/": "bsd",
+    "exploit/solaris/": "solaris",
+    "exploit/android/": "android",
+    "exploit/apple_ios/": "osx",
+    "exploit/hpux/": "hpux",
+    "exploit/aix/": "aix",
+    "exploit/bsdi/": "bsdi",
+    "exploit/netware/": "netware",
 }
 
-# ── Family -> module path tokens (broad service-family match) ─────────────────
+DATABASE_SUBTYPES: dict[str, tuple[str, ...]] = {
+    "mysql": ("mysql", "mariadb", "percona"),
+    "postgres": ("postgres", "postgresql", "pgsql"),
+    "redis": ("redis",),
+    "mongo": ("mongo", "mongodb"),
+    "mssql": ("mssql", "sqlserver"),
+    "oracle": ("oracle", "tns"),
+}
+
 FAMILY_PATH_TOKENS: dict[ServiceFamily, tuple[str, ...]] = {
     ServiceFamily.WEB: (
         "/http/", "/webapp/", "apache", "nginx", "iis", "tomcat", "jetty",
@@ -104,91 +345,149 @@ FAMILY_PATH_TOKENS: dict[ServiceFamily, tuple[str, ...]] = {
         "phpmyadmin", "weblogic", "jboss", "glassfish", "coldfusion",
         "struts", "spring", "express", "gunicorn", "uvicorn", "werkzeug",
     ),
-    ServiceFamily.SSH: (
-        "/ssh/", "openssh", "libssh", "libssh2", "paramiko", "dropbear",
-    ),
+    ServiceFamily.SSH: ("/ssh/",) + _SSH_TOKENS,
     ServiceFamily.SMB: (
-        "/smb/", "samba", "smb", "netbios", "cifs", "ms08_067", "ms17_010",
-        "eternalblue", "psexec",
+        "/smb/", "samba", "smb", "netbios", "cifs", "ms08_067",
+        "ms17_010", "eternalblue", "psexec",
     ),
     ServiceFamily.DATABASE: (
-        "/mysql/", "/postgres/", "/redis/", "/mongo/", "/mssql/", "/oracle/",
-        "/mariadb/", "/percona/", "sqlserver", "tns",
+        "/mysql/", "/postgres/", "/redis/", "/mongo/", "/mssql/",
+        "/oracle/", "/mariadb/", "/percona/", "sqlserver", "tns",
     ),
     ServiceFamily.FTP: (
-        "/ftp/", "vsftpd", "proftpd", "pureftpd", "pure-ftpd", "wuftpd", "filezilla",
+        "/ftp/", "vsftpd", "proftpd", "pureftpd", "pure-ftpd", "wuftpd",
+        "filezilla",
     ),
     ServiceFamily.MAIL: (
-        "/smtp/", "/imap/", "/pop3/", "smtp", "imap", "pop3",
-        "exim", "postfix", "dovecot", "sendmail", "roundcube", "squirrelmail", "zimbra",
+        "/smtp/", "/imap/", "/pop3/", "smtp", "imap", "pop3", "exim",
+        "postfix", "dovecot", "sendmail", "roundcube", "squirrelmail",
+        "zimbra",
     ),
     ServiceFamily.REMOTE_ACCESS: (
-        "/rdp/", "/vnc/", "/telnet/", "/winrm/",
-        "rdp", "vnc", "telnet", "winrm", "x11", "teamviewer", "anydesk",
+        "/rdp/", "/vnc/", "/telnet/", "/winrm/", "rdp", "vnc", "telnet",
+        "winrm", "x11", "teamviewer", "anydesk",
+    ),
+    ServiceFamily.DNS: (
+        "/dns/", "bind", "dnsmasq", "unbound", "named",
+    ),
+    ServiceFamily.SNMP: (
+        "/snmp/", "snmp", "net_snmp",
+    ),
+    ServiceFamily.LDAP: (
+        "/ldap/", "ldap", "openldap",
+    ),
+    ServiceFamily.NTP: (
+        "/ntp/", "ntp", "ntpd", "chrony",
     ),
     ServiceFamily.OTHER: (
-        "/dns/", "/snmp/", "/ldap/",
-        "bind", "dnsmasq", "unbound", "named",
-        "snmp", "openldap", "elasticsearch", "rabbitmq", "kafka", "docker",
+        "/dns/", "/snmp/", "/ldap/", "bind", "dnsmasq", "unbound",
+        "named", "snmp", "openldap", "elasticsearch", "rabbitmq",
+        "kafka", "docker",
     ),
 }
 
-# ── Product-specific discriminating tokens ───────────────────────────────────
 PRODUCT_EXCLUSIVE_TOKENS: frozenset[str] = frozenset({
-    # Apache sub-projects (not httpd itself)
     "airflow", "continuum", "couchdb", "druid", "flink", "hadoop",
-    "james", "superset", "apisix", "text4shell",
-    "hbase", "hive", "hugegraph", "kafka", "karaf", "nifi", "ofbiz",
-    "ranger", "solr", "spark", "struts", "zookeeper",
-    # App servers / runtimes / frameworks
-    "activemq", "coldfusion", "glassfish", "jboss", "jetty",
-    "log4j", "spring", "weblogic", "websphere", "django", "flask", "laravel", "rails",
-    "phusion", "passenger",
-    # CMS / web apps / panels / DevOps
+    "james", "superset", "apisix", "text4shell", "hbase", "hive",
+    "hugegraph", "kafka", "karaf", "nifi", "ofbiz", "ranger", "solr",
+    "spark", "struts", "zookeeper", "activemq", "coldfusion", "glassfish",
+    "jboss", "jetty", "log4j", "spring", "weblogic", "websphere",
+    "django", "flask", "laravel", "rails", "phusion", "passenger",
     "drupal", "joomla", "magento", "prestashop", "wordpress",
-    "phpmyadmin", "roundcube", "squirrelmail", "webmin", "cockpit", "ajenti",
-    "cpanel", "plesk", "bitbucket", "confluence", "gitlab", "grafana",
-    "jenkins", "jira", "kibana", "sonarqube", "nexus", "artifactory",
-    "argocd", "rancher", "kubernetes", "k8s", "traefik", "haproxy", "envoy",
-    # Network / security / appliances / OT / IoT
-    "citrix", "fortigate", "fortinet", "f5", "bigip", "sophos", "sonicwall",
-    "checkpoint", "cisco", "junos", "netscaler", "paloalto", "pulse",
-    "mikrotik", "ubiquiti", "unifi", "hikvision", "dahua", "ivanti",
-    "zoho", "manageengine", "solarwinds",
-    # Databases / search / caches / crypto
-    "cassandra", "couchbase", "memcached", "redis",
-    "elasticsearch", "opensearch", "yassl",
+    "phpmyadmin", "roundcube", "squirrelmail", "webmin", "cockpit",
+    "ajenti", "cpanel", "plesk", "bitbucket", "confluence", "gitlab",
+    "grafana", "jenkins", "jira", "kibana", "sonarqube", "nexus",
+    "artifactory", "argocd", "rancher", "kubernetes", "k8s", "traefik",
+    "haproxy", "envoy", "citrix", "fortigate", "fortinet", "f5", "bigip",
+    "sophos", "sonicwall", "checkpoint", "cisco", "junos", "netscaler",
+    "paloalto", "pulse", "mikrotik", "ubiquiti", "unifi", "hikvision",
+    "dahua", "ivanti", "zoho", "manageengine", "solarwinds", "cassandra",
+    "couchbase", "memcached", "redis", "elasticsearch", "opensearch",
+    "yassl",
 })
 
-# ── Generic / ambiguous product identifiers ───────────────────────────────────
 GENERIC_PRODUCT_PATTERNS: tuple[str, ...] = (
-    "golang", "go ", "net/http",
-    "lighttpd", "caddy", "httpd",
+    "golang",
+    "net/http",
+    "lighttpd",
+    "caddy",
     "openssl",
-    "unknown", "tcpwrapped",
+    "unknown",
+    "tcpwrapped",
 )
 
+# ── module_type / check_support normalization ───────────────────────────────
+_KNOWN_MODULE_TYPES: frozenset[str] = frozenset({
+    "exploit", "auxiliary", "post", "payload", "encoder", "nop", "evasion",
+})
+
+_CHECK_SUPPORT_ALIASES: dict[str, str] = {
+    "yes": "supported",
+    "y": "supported",
+    "true": "supported",
+    "1": "supported",
+    "no": "unsupported",
+    "n": "unsupported",
+    "false": "unsupported",
+    "0": "unsupported",
+    "unknown": "unknown",
+    "": "unknown",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceMatchProfile:
+    """Normalized representation of a single open service and its matchable signals."""
+
+    product_raw: str
+    service_raw: str
+    product_norm: str
+    svc_lower: str
+    is_ssh_service: bool
+    has_specific_identity: bool
+    is_generic: bool
+    os_key: str
+    blocked_prefixes: tuple[str, ...]
+    svc_cves: frozenset[str]
+    product_tokens: frozenset[str]
+    clue_tokens: frozenset[str]
+    cpe_tokens: frozenset[str]
+    family_tokens: frozenset[str]
+    match_tokens: frozenset[str]
+    all_tokens: frozenset[str]
+    svc_exclusive_tokens: frozenset[str]
+    svc_db_subtype: str = ""
+
+
+@dataclass(slots=True)
+class ModuleEvalContext:
+    """Intermediate evaluation state for a candidate module against a service."""
+
+    module: str
+    mod_lower: str
+    mod_parts: frozenset[str]
+    mod_meta: dict[str, Any]
+    module_type: str
+    matched_cves: list[str] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    matched_cpes: list[str] = field(default_factory=list)
+    score: float = 0.0
+    version_matched: str = ""
+    version_status: str = "unknown"
+    prerequisites: list[str] = field(default_factory=list)
+    check_support: str = "unknown"
+
+
+# ── normalization helpers ───────────────────────────────────────────────────
 
 def _normalize_architecture(raw: str) -> str:
-    """Normalize common Nmap and Metasploit architecture labels."""
     value = (raw or "").strip().lower().replace("-", "_").replace(" ", "")
     aliases = {
-        "amd64": "x64",
-        "x86_64": "x64",
-        "x86_64h": "x64",
-        "i386": "x86",
-        "i486": "x86",
-        "i586": "x86",
-        "i686": "x86",
-        "i86pc": "x86",
-        "armle": "arm",
-        "armv5": "arm",
-        "armv6": "arm",
-        "armv7": "arm",
-        "aarch64": "arm64",
-        "armv8": "arm64",
-        "ppc": "powerpc",
-        "ppc64": "powerpc64",
+        "amd64": "x64", "x86_64": "x64", "x86_64h": "x64",
+        "i386": "x86", "i486": "x86", "i586": "x86", "i686": "x86",
+        "i86pc": "x86", "armle": "arm", "armv5": "arm", "armv6": "arm",
+        "armv7": "arm", "aarch64": "arm64", "armv8": "arm64",
+        "ppc": "powerpc", "ppc64": "powerpc64",
     }
     return aliases.get(value, value)
 
@@ -204,7 +503,6 @@ def _parse_version_tuple(raw: str) -> tuple[int, ...] | None:
 
 
 def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
-    """Compare numeric versions while treating missing trailing components as zero."""
     width = max(len(left), len(right))
     lhs = left + (0,) * (width - len(left))
     rhs = right + (0,) * (width - len(right))
@@ -212,10 +510,10 @@ def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
 
 
 def _cpe23_identity(cpe: str) -> tuple[str, str, str] | None:
-    """Return CPE part/vendor/product for 2.2 URI or 2.3 formatted identifiers."""
+    """Return (part, vendor, product) for 2.2 URI or 2.3 formatted identifiers."""
     parts = (cpe or "").strip().split(":")
     if len(parts) >= 6 and parts[0] == "cpe" and parts[1] == "2.3":
-        part, vendor, product = (value.lower() for value in parts[2:5])
+        part, vendor, product = (v.lower() for v in parts[2:5])
     elif len(parts) >= 5 and parts[0] == "cpe" and parts[1].startswith("/"):
         part, vendor, product = (parts[1][1:].lower(), parts[2].lower(), parts[3].lower())
     else:
@@ -223,6 +521,30 @@ def _cpe23_identity(cpe: str) -> tuple[str, str, str] | None:
     if not vendor or not product or vendor in ("*", "-") or product in ("*", "-"):
         return None
     return part, vendor, product
+
+
+def _cpe23_identity_relaxed(cpe: str) -> tuple[str, str, str] | None:
+    """Like _cpe23_identity but preserves '*' wildcards for matching."""
+    parts = (cpe or "").strip().split(":")
+    if len(parts) >= 6 and parts[0] == "cpe" and parts[1] == "2.3":
+        part, vendor, product = (v.lower() for v in parts[2:5])
+    elif len(parts) >= 5 and parts[0] == "cpe" and parts[1].startswith("/"):
+        part, vendor, product = (parts[1][1:].lower(), parts[2].lower(), parts[3].lower())
+    else:
+        return None
+    if not product or product == "-":
+        return None
+    return part, vendor or "*", product
+
+
+def _cpe_identity_match(a: tuple[str, str, str], b: tuple[str, str, str]) -> bool:
+    """Match two relaxed CPE identities, treating '*' as wildcard on either side."""
+    if not a or not b:
+        return False
+    for x, y in zip(a, b):
+        if x != "*" and y != "*" and x != y:
+            return False
+    return True
 
 
 def _cpe_version(cpe: str) -> str:
@@ -234,41 +556,57 @@ def _cpe_version(cpe: str) -> str:
     return ""
 
 
+def _iter_nvd_cpes(record: dict[str, Any]) -> Iterable[str]:
+    """Yield every CPE found in a record, including nested configurations/cpeMatch."""
+    for cpe in record.get("cpes") or []:
+        yield str(cpe)
+    for conf in record.get("configurations") or []:
+        if not isinstance(conf, dict):
+            continue
+        for node in conf.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            for match in node.get("cpeMatch") or []:
+                if isinstance(match, dict) and match.get("criteria"):
+                    yield str(match["criteria"])
+
+
 def _version_in_nvd_ranges(
     version_str: str,
     nvd_record: dict[str, Any],
     service_cpes: list[str] | None = None,
 ) -> bool:
-    """Return True only when an NVD affected range matches this service CPE identity."""
     obs = _parse_version_tuple(version_str)
     if not obs:
         return False
 
-    service_ids = {identity for identity in (
-        _cpe23_identity(cpe) for cpe in (service_cpes or [])
-    ) if identity}
-    ranges = nvd_record.get("version_ranges") or []
-    exact_cpes = nvd_record.get("cpes") or []
+    service_ids = [
+        identity
+        for identity in (_cpe23_identity_relaxed(cpe) for cpe in (service_cpes or []))
+        if identity
+    ]
+    if not service_ids:
+        return False
 
-    for cpe in exact_cpes:
-        identity = _cpe23_identity(str(cpe))
+    ranges = nvd_record.get("version_ranges") or []
+    if len(ranges) > 256:
+        ranges = ranges[:256]
+
+    for cpe in _iter_nvd_cpes(nvd_record):
+        identity = _cpe23_identity_relaxed(cpe)
         if not identity:
             continue
-        if not service_ids or identity not in service_ids:
+        if not any(_cpe_identity_match(identity, sid) for sid in service_ids):
             continue
-        cpe_version = _parse_version_tuple(_cpe_version(str(cpe)))
+        cpe_version = _parse_version_tuple(_cpe_version(cpe))
         if cpe_version and _compare_versions(obs, cpe_version) == 0:
             return True
 
     for bounds in ranges:
         if not isinstance(bounds, dict):
             continue
-        criteria = _cpe23_identity(str(bounds.get("criteria") or ""))
-        if not criteria:
-            continue
-        if service_ids and criteria not in service_ids:
-            continue
-        if not service_ids:
+        criteria = _cpe23_identity_relaxed(str(bounds.get("criteria") or ""))
+        if not criteria or not any(_cpe_identity_match(criteria, sid) for sid in service_ids):
             continue
 
         start_inc = _parse_version_tuple(str(bounds.get("versionStartIncluding") or ""))
@@ -294,30 +632,37 @@ def _version_range_status(
     nvd_records: list[dict[str, Any]],
     service_cpes: list[str],
 ) -> str:
-    """Classify version evidence as affected, outside_range, or unknown."""
     obs = _parse_version_tuple(version_str)
     if not obs:
         return "unknown"
-    service_ids = {identity for identity in (
-        _cpe23_identity(cpe) for cpe in service_cpes
-    ) if identity}
+    service_ids = [
+        identity
+        for identity in (_cpe23_identity_relaxed(cpe) for cpe in service_cpes)
+        if identity
+    ]
     if not service_ids:
         return "unknown"
 
     for record in nvd_records:
-        for cpe in record.get("cpes") or []:
-            identity = _cpe23_identity(str(cpe))
-            if identity in service_ids:
-                exact_version = _parse_version_tuple(_cpe_version(str(cpe)))
+        for cpe in _iter_nvd_cpes(record):
+            identity = _cpe23_identity_relaxed(cpe)
+            if not identity:
+                continue
+            if any(_cpe_identity_match(identity, sid) for sid in service_ids):
+                exact_version = _parse_version_tuple(_cpe_version(cpe))
                 if exact_version and obs == exact_version:
                     return "affected"
 
     has_applicable_range = False
     for record in nvd_records:
-        for bounds in record.get("version_ranges") or []:
+        ranges = record.get("version_ranges") or []
+        if len(ranges) > 256:
+            ranges = ranges[:256]
+        for bounds in ranges:
             if not isinstance(bounds, dict):
                 continue
-            if _cpe23_identity(str(bounds.get("criteria") or "")) not in service_ids:
+            criteria = _cpe23_identity_relaxed(str(bounds.get("criteria") or ""))
+            if not criteria or not any(_cpe_identity_match(criteria, sid) for sid in service_ids):
                 continue
             has_applicable_range = True
             if _version_in_nvd_ranges(version_str, {"version_ranges": [bounds]}, service_cpes):
@@ -337,13 +682,10 @@ def _infer_host_os_key(target: HostTarget) -> str:
     os_text = f"{target.os_name} {' '.join(target.shodan_tags)}".lower()
     if any(k in os_text for k in ("freebsd", "openbsd", "netbsd", "dragonfly")):
         return "bsd"
-    if any(
-        k in os_text
-        for k in (
-            "linux", "ubuntu", "debian", "kali", "centos", "fedora",
-            "arch", "rhel", "alpine",
-        )
-    ):
+    if any(k in os_text for k in (
+        "linux", "ubuntu", "debian", "kali", "centos", "fedora", "arch",
+        "rhel", "alpine",
+    )):
         return "linux"
     if "windows" in os_text:
         return "windows"
@@ -353,11 +695,11 @@ def _infer_host_os_key(target: HostTarget) -> str:
 
 
 def _infer_os_from_services(target: HostTarget) -> str:
-    """Heuristic OS inference from service fingerprints and CPE strings."""
+    """Heuristic OS inference from CPE strings and service banners (score-based)."""
     for svc in target.ports.values():
         for cpe in svc.cpe:
             cpe_l = cpe.lower()
-            if any(token in cpe_l for token in (":o:freebsd:", ":o:openbsd:", ":o:netbsd:", ":o:dragonfly:")):
+            if any(t in cpe_l for t in (":o:freebsd:", ":o:openbsd:", ":o:netbsd:", ":o:dragonfly:")):
                 return "bsd"
             if ":o:linux:" in cpe_l or ":o:canonical:" in cpe_l or ":o:debian:" in cpe_l:
                 return "linux"
@@ -369,79 +711,86 @@ def _infer_os_from_services(target: HostTarget) -> str:
     bsd_signals = ("freebsd", "openbsd", "netbsd", "dragonfly")
     linux_signals = (
         "dropbear", "openssh", "ubuntu", "debian", "centos", "fedora",
-        "rhel", "alpine", "arch", "kali", "linux", "unix",
-        "synology", "qnap", "vsftpd", "proftpd", "postfix", "exim",
-        "dovecot", "apache/", "apache httpd", "nginx/", "mysql",
-        "postgresql", "ssh",
+        "rhel", "alpine", "arch", "kali", "linux", "unix", "synology",
+        "qnap", "vsftpd", "proftpd", "postfix", "exim", "dovecot",
+        "apache/", "apache httpd", "nginx/", "mysql", "postgresql", "ssh",
     )
     windows_signals = (
         "microsoft", "iis", "windows", "ms sql", "mssql", "sql server",
-        "exchange", "outlook web", "sharepoint", "winrm",
-        "active directory", "ms-wbt-server", "openssh for windows",
+        "exchange", "outlook web", "sharepoint", "winrm", "active directory",
+        "ms-wbt-server", "openssh for windows",
     )
     macos_signals = ("darwin", "macos", "apple")
 
     all_text = " ".join(
-        f"{svc.product} {svc.version} {svc.service_name} {svc.extrainfo}"
+        f"{svc.product} {svc.version} {svc.service_name} {svc.extrainfo or ''}"
         for svc in target.ports.values()
     ).lower()
 
-    bsd_hits = sum(1 for s in bsd_signals if s in all_text)
-    linux_hits = sum(1 for s in linux_signals if s in all_text)
-    windows_hits = sum(1 for s in windows_signals if s in all_text)
-    macos_hits = sum(1 for s in macos_signals if s in all_text)
-
-    if bsd_hits:
-        return "bsd"
-    if linux_hits > windows_hits and linux_hits > macos_hits:
-        return "linux"
-    if windows_hits > linux_hits and windows_hits > macos_hits:
-        return "windows"
-    if macos_hits > linux_hits and macos_hits > windows_hits:
-        return "osx"
-    return ""
+    scores = {
+        "bsd": sum(1 for s in bsd_signals if s in all_text),
+        "linux": sum(1 for s in linux_signals if s in all_text),
+        "windows": sum(1 for s in windows_signals if s in all_text),
+        "osx": sum(1 for s in macos_signals if s in all_text),
+    }
+    best = max(scores, key=lambda k: scores[k])
+    return best if scores[best] > 0 else ""
 
 
 def _is_generic_product(product_norm: str) -> bool:
-    """True when the product string is too vague to discriminate between modules."""
     return any(pat in product_norm for pat in GENERIC_PRODUCT_PATTERNS)
 
 
-def _token_in_mod(token: str, mod_lower: str) -> bool:
+@lru_cache(maxsize=8192)
+def _cached_module_segments(mod_lower: str) -> frozenset[str]:
+    return frozenset(seg for seg in MODULE_PART_SPLIT_RE.split(mod_lower) if seg)
+
+
+def _token_in_mod(token: str, mod_lower: str, mod_parts: frozenset[str] | None = None) -> bool:
     """True when token appears as a complete path/word segment in mod_lower."""
     if not token or token not in mod_lower:
         return False
     if "/" in token:
         return token in mod_lower
-    return token in re.split(r"[/_-]", mod_lower)
+    parts = mod_parts if mod_parts is not None else _cached_module_segments(mod_lower)
+    return token in parts
 
 
-def _multi_token_hit(match_tokens: set[str], mod_lower: str) -> int:
-    """Count how many tokens appear as complete segments in the module path."""
-    return sum(1 for tok in match_tokens if _token_in_mod(tok, mod_lower))
+def _multi_token_hit(
+    match_tokens: Iterable[str],
+    mod_lower: str,
+    mod_parts: frozenset[str],
+) -> int:
+    return sum(1 for tok in match_tokens if _token_in_mod(tok, mod_lower, mod_parts))
 
 
-def _extract_clue_tokens(target: HostTarget, svc: PortService) -> set[str]:
-    """Extract normalized tokens from port/host clues and NSE script outputs."""
+def _tokens_from_text(text: str, min_len: int = 3) -> set[str]:
+    if not text or len(text) > MAX_CLUE_LEN:
+        return set()
+    return {
+        tok for tok in SEGMENT_SPLIT_RE.split(text.lower())
+        if len(tok) >= min_len and tok not in STOPWORDS
+    }
+
+
+def _extract_clue_tokens(svc: PortService) -> set[str]:
     tokens: set[str] = set()
     for clue in svc.clues:
         if clue.kind not in CLUE_TOKEN_KINDS or not clue.value:
             continue
-        for tok in re.split(r"[^a-z0-9]+", str(clue.value).lower()):
-            if len(tok) >= 3 and tok not in STOPWORDS:
-                tokens.add(tok)
+        tokens |= _tokens_from_text(str(clue.value), min_len=3)
 
     for script_id, output in (svc.nse_scripts or {}).items():
-        if script_id in CLUE_NSE_SCRIPTS and output:
-            for tok in re.split(r"[^a-z0-9]+", output.lower()):
-                if len(tok) >= 3 and tok not in STOPWORDS:
-                    tokens.add(tok)
+        if script_id in CLUE_NSE_SCRIPTS and output and len(str(output)) <= MAX_NSE_LEN:
+            tokens |= _tokens_from_text(str(output), min_len=3)
+
+    if svc.extrainfo:
+        tokens |= _tokens_from_text(str(svc.extrainfo), min_len=3)
 
     return tokens
 
 
 def _is_non_web_http_module(svc: PortService, mod_lower: str) -> bool:
-    """True if module targets HTTP/HTTPS while service is explicitly non-HTTP."""
     if svc.family == ServiceFamily.WEB:
         return False
     if svc.service_name.lower() in ("http", "https", "http-alt", "https-alt"):
@@ -449,50 +798,92 @@ def _is_non_web_http_module(svc: PortService, mod_lower: str) -> bool:
     return "/http/" in mod_lower or "/webapp/" in mod_lower
 
 
+def _normalize_check_support(raw: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("supported", "unsupported", "unknown"):
+        return val
+    return _CHECK_SUPPORT_ALIASES.get(val, "unknown")
+
+
+def _normalize_module_type(raw: str, mod_lower: str) -> str:
+    val = str(raw or "").strip().lower()
+    if val in _KNOWN_MODULE_TYPES:
+        return val
+    if not val and "/" in mod_lower:
+        head = mod_lower.split("/", 1)[0]
+        return head if head in _KNOWN_MODULE_TYPES else ""
+    return val
+
+
+def _normalize_metadata_map(metadata_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Case + trailing-slash tolerant metadata index."""
+    out: dict[str, dict[str, Any]] = {}
+    for k, v in (metadata_map or {}).items():
+        out[str(k).strip().rstrip("/").lower()] = v
+    return out
+
+
+def _redact(text: str, maxlen: int = 120) -> str:
+    s = str(text or "")
+    return s[:maxlen] + ("…" if len(s) > maxlen else "")
+
+
 class StrictCandidateMatcher:
     """Matches service clues and NVD data to Metasploit modules without noisy cross-product matches."""
 
-    def __init__(self, max_candidates_per_port: int = 5) -> None:
+    def __init__(
+        self,
+        max_candidates_per_port: int = 5,
+        debug: bool | None = None,
+        min_score: float = 20.0,
+    ) -> None:
         self.max_candidates_per_port = max(1, int(max_candidates_per_port))
+        self.min_score = max(0.0, float(min_score))
+        if debug is None:
+            debug = os.environ.get("STRICT_MATCHER_DEBUG", "").strip() in ("1", "true", "yes", "on")
+        self.debug = bool(debug)
 
+    # ── debug helpers ───────────────────────────────────────────────────────
+    def _dbg(self, msg: str) -> None:
+        if self.debug:
+            print(f"[matcher] {msg}")
+
+    def _dbg_reject(self, module: str, reason: str) -> None:
+        if self.debug:
+            print(f"[matcher] REJECT {module}: {reason}")
+
+    # ── static helpers ──────────────────────────────────────────────────────
     @staticmethod
     def _extract_module_cves(module_path: str) -> list[str]:
         return list(dict.fromkeys(m.group(0).upper() for m in CVE_RE.finditer(module_path or "")))
 
     @staticmethod
-    def _cpe_product_tokens(cpe_list: list[str]) -> set[str]:
+    def _cpe_product_tokens(cpe_list: Iterable[str]) -> set[str]:
+        """Extract vendor + product tokens from CPE identifiers (URI or 2.3)."""
         tokens: set[str] = set()
         for cpe in cpe_list:
-            parts = cpe.split(":")
-            if len(parts) >= 5:
-                for idx in (3, 4):
-                    val = parts[idx].strip().lower()
-                    if val and val not in ("*", "-"):
-                        tokens.add(val)
+            identity = _cpe23_identity(str(cpe))
+            if not identity:
+                continue
+            _, vendor, product = identity
+            for val in (vendor, product):
+                if val and val not in ("*", "-") and val not in STOPWORDS:
+                    tokens.add(val)
         return tokens
 
-    def match_port(
-        self,
-        target: HostTarget,
-        svc: PortService,
-        modules: Iterable[str],
-        nvd_by_cve: dict[str, dict[str, Any]] | None = None,
-        module_metadata: dict[str, dict[str, Any]] | None = None,
-    ) -> list[CandidateModule]:
-        """Score and rank candidate modules for one open PortService."""
-        if svc.state != "open":
-            return []
+    # ── profile building ────────────────────────────────────────────────────
+    def _build_service_profile(self, target: HostTarget, svc: PortService) -> ServiceMatchProfile:
+        nse_cves = [c.upper() for c in (svc.nse_cves or [])]
+        clue_cves: list[str] = []
+        for cl in svc.clues or []:
+            if cl.kind == "cve" and cl.value:
+                clue_cves.extend(m.upper() for m in CVE_RE.findall(str(cl.value)))
+        svc_cves = frozenset(nse_cves + clue_cves)
 
-        nvd_map = nvd_by_cve or {}
-        metadata_map = module_metadata or {}
-        svc_cves = set(
-            [c.upper() for c in svc.nse_cves]
-            + [cl.value.upper() for cl in svc.clues if cl.kind == "cve"]
-        )
         product_raw = (svc.product or "").strip()
         service_raw = (svc.service_name or "").strip()
         product_norm = (product_raw or service_raw).lower()
-        svc_lower = f"{service_raw} {product_raw}".lower()
+        svc_lower = f"{service_raw} {product_raw} {svc.extrainfo or ''}".lower()
         is_ssh_service = svc.family == ServiceFamily.SSH or "ssh" in svc_lower
 
         has_specific_identity = bool(
@@ -500,14 +891,13 @@ class StrictCandidateMatcher:
         )
         is_generic = _is_generic_product(product_norm)
 
-        product_tokens: set[str] = {
-            tok
-            for tok in re.split(r"[^a-z0-9]+", product_norm)
+        product_tokens = frozenset(
+            tok for tok in SEGMENT_SPLIT_RE.split(product_norm)
             if len(tok) >= 3 and tok not in STOPWORDS
-        }
-        clue_tokens = _extract_clue_tokens(target, svc)
-        cpe_tokens = self._cpe_product_tokens(svc.cpe)
-        family_tokens = FAMILY_PATH_TOKENS.get(svc.family, ())
+        )
+        clue_tokens = frozenset(_extract_clue_tokens(svc))
+        cpe_tokens = frozenset(self._cpe_product_tokens(svc.cpe or []))
+        family_tokens = frozenset(FAMILY_PATH_TOKENS.get(svc.family, ()))
 
         os_key = _infer_host_os_key(target) or _infer_os_from_services(target)
         blocked_prefixes = (
@@ -520,12 +910,231 @@ class StrictCandidateMatcher:
             if svc.family == ServiceFamily.DATABASE
             else ""
         )
-        subtype_tokens = set(DATABASE_SUBTYPES.get(svc_db_subtype, ())) if svc_db_subtype else set()
+        subtype_tokens = (
+            frozenset(DATABASE_SUBTYPES.get(svc_db_subtype, ()))
+            if svc_db_subtype
+            else frozenset()
+        )
         match_tokens = product_tokens | subtype_tokens
         all_tokens = match_tokens | clue_tokens
 
         identity_blob = f"{product_norm} {' '.join(sorted(clue_tokens))}"
-        svc_exclusive_tokens = {t for t in PRODUCT_EXCLUSIVE_TOKENS if t in identity_blob}
+        identity_parts = set(SEGMENT_SPLIT_RE.split(identity_blob))
+        svc_exclusive_tokens = frozenset(
+            t for t in PRODUCT_EXCLUSIVE_TOKENS if t in identity_parts
+        )
+
+        return ServiceMatchProfile(
+            product_raw=product_raw,
+            service_raw=service_raw,
+            product_norm=product_norm,
+            svc_lower=svc_lower,
+            is_ssh_service=is_ssh_service,
+            has_specific_identity=has_specific_identity,
+            is_generic=is_generic,
+            os_key=os_key,
+            blocked_prefixes=blocked_prefixes,
+            svc_cves=svc_cves,
+            product_tokens=product_tokens,
+            clue_tokens=clue_tokens,
+            cpe_tokens=cpe_tokens,
+            family_tokens=family_tokens,
+            match_tokens=match_tokens,
+            all_tokens=all_tokens,
+            svc_exclusive_tokens=svc_exclusive_tokens,
+            svc_db_subtype=svc_db_subtype,
+        )
+
+    # ── CVE resolution (precomputed requirements) ───────────────────────────
+    def _precompute_cve_requirements(
+        self,
+        profile: ServiceMatchProfile,
+        nvd_map: dict[str, dict[str, Any]],
+    ) -> dict[str, frozenset[str]]:
+        """For each service CVE, return the set of module tokens that would satisfy it."""
+        requirements: dict[str, frozenset[str]] = {}
+        for cve in profile.svc_cves:
+            rec = nvd_map.get(cve)
+            if not rec:
+                continue
+            cpe_tokens = frozenset(self._cpe_product_tokens(_iter_nvd_cpes(rec)))
+            if not cpe_tokens:
+                continue
+            desc_lower = str(rec.get("description") or "").lower()
+            svc_matches_cve = bool(
+                (profile.all_tokens & cpe_tokens)
+                or (len(profile.product_norm) >= 4 and profile.product_norm in desc_lower)
+            )
+            if svc_matches_cve:
+                requirements[cve] = cpe_tokens
+        return requirements
+
+    def _resolve_matched_cves(
+        self,
+        profile: ServiceMatchProfile,
+        ctx: ModuleEvalContext,
+        cve_requirements: dict[str, frozenset[str]],
+    ) -> list[str]:
+        mod_cves = sorted(
+            set(self._extract_module_cves(ctx.module))
+            | {
+                str(cve).upper()
+                for cve in (ctx.mod_meta.get("cves") or [])
+                if CVE_RE.fullmatch(str(cve))
+            }
+        )
+        matched = sorted(cve for cve in mod_cves if cve in profile.svc_cves)
+
+        for cve, required_tokens in cve_requirements.items():
+            if cve in matched:
+                continue
+            if any(_token_in_mod(tok, ctx.mod_lower, ctx.mod_parts) for tok in required_tokens):
+                matched.append(cve)
+
+        return matched
+
+    # ── guards ──────────────────────────────────────────────────────────────
+    def _passes_hard_guards(
+        self,
+        target: HostTarget,
+        svc: PortService,
+        profile: ServiceMatchProfile,
+        ctx: ModuleEvalContext,
+    ) -> bool:
+        has_cve = bool(ctx.matched_cves)
+
+        # 1. Example/sample modules
+        if ctx.mod_lower.startswith("exploit/example") and not has_cve:
+            self._dbg_reject(ctx.module, "example path")
+            return False
+        if (ctx.mod_parts & EXAMPLE_PATH_SEGMENTS) and not has_cve:
+            self._dbg_reject(ctx.module, "example/sample segment")
+            return False
+
+        # 2. Local session modules
+        if ctx.module_type == "local" and not has_cve:
+            self._dbg_reject(ctx.module, "local module without CVE")
+            return False
+
+        # 3. Per-family allowlist (applies when a specific product is known)
+        if profile.has_specific_identity and not has_cve:
+            allowlist = FAMILY_ALLOWED_SEGMENTS.get(svc.family)
+            if allowlist and not any(
+                _token_in_mod(tok, ctx.mod_lower, ctx.mod_parts) for tok in allowlist
+            ):
+                self._dbg_reject(
+                    ctx.module,
+                    f"{svc.family.value} service: module path lacks family token",
+                )
+                return False
+
+        # 3b. SSH noise blacklist (second layer)
+        if profile.is_ssh_service and not has_cve:
+            if any(
+                _token_in_mod(tok, ctx.mod_lower, ctx.mod_parts)
+                for tok in NON_SSH_NOISE_TOKENS
+            ):
+                self._dbg_reject(ctx.module, "SSH service: noise token in path")
+                return False
+
+        # 4. Family-blocked segments
+        blocked_family_segs = FAMILY_BLOCKED_SEGMENTS.get(svc.family, frozenset())
+        if blocked_family_segs and not has_cve and (ctx.mod_parts & blocked_family_segs):
+            self._dbg_reject(ctx.module, f"family-blocked segment for {svc.family.value}")
+            return False
+
+        # 5. Platform compatibility (metadata + path-derived fallback)
+        declared_platforms = {
+            str(p).strip().lower()
+            for p in (ctx.mod_meta.get("platforms") or [])
+            if str(p).strip()
+        }
+        if not declared_platforms:
+            for prefix, plat in PATH_PLATFORM.items():
+                if ctx.mod_lower.startswith(prefix):
+                    declared_platforms.add(plat)
+                    break
+        known_platforms = {
+            "linux": {"linux", "unix"},
+            "bsd": {"bsd", "freebsd", "openbsd", "netbsd"},
+            "windows": {"windows", "win", "win32", "win64"},
+            "osx": {"osx", "macos", "darwin"},
+        }
+        recognized = declared_platforms & {
+            "linux", "unix", "bsd", "freebsd", "openbsd", "netbsd",
+            "windows", "win", "win32", "win64", "osx", "macos", "darwin",
+        }
+        compatible = known_platforms.get(profile.os_key, set())
+        if compatible and recognized and not (declared_platforms & compatible) and not has_cve:
+            self._dbg_reject(ctx.module, "platform metadata incompatible")
+            return False
+
+        # 6. Architecture compatibility
+        declared_arches = {
+            _normalize_architecture(str(arch))
+            for arch in (ctx.mod_meta.get("architectures") or [])
+            if str(arch).strip()
+        }
+        host_arch = (
+            _normalize_architecture(target.architecture)
+            if target.architecture and target.architecture_accuracy >= 80
+            else ""
+        )
+        if host_arch and declared_arches and host_arch not in declared_arches and not has_cve:
+            self._dbg_reject(ctx.module, "architecture incompatible")
+            return False
+
+        # 7. OS path-prefix blocklist
+        if profile.blocked_prefixes and not has_cve:
+            if any(ctx.mod_lower.startswith(p) for p in profile.blocked_prefixes):
+                self._dbg_reject(ctx.module, "OS path prefix blocklisted")
+                return False
+
+        # 8. Product-exclusive mismatch (segment-aware)
+        mod_exclusive = {t for t in PRODUCT_EXCLUSIVE_TOKENS if t in ctx.mod_parts}
+        if mod_exclusive and not (mod_exclusive & profile.svc_exclusive_tokens) and not has_cve:
+            self._dbg_reject(ctx.module, f"exclusive token mismatch {sorted(mod_exclusive)}")
+            return False
+
+        # 9. HTTP module vs non-HTTP service
+        if _is_non_web_http_module(svc, ctx.mod_lower) and not has_cve:
+            self._dbg_reject(ctx.module, "HTTP module against non-HTTP service")
+            return False
+
+        # 10. DB sub-type mismatch
+        if svc.family == ServiceFamily.DATABASE and profile.svc_db_subtype and not has_cve:
+            mod_db_subtype = _detect_db_subtype(ctx.mod_lower)
+            if mod_db_subtype != profile.svc_db_subtype:
+                self._dbg_reject(ctx.module, "DB subtype mismatch")
+                return False
+
+        return True
+
+    # ── main entry points ───────────────────────────────────────────────────
+    def match_port(
+        self,
+        target: HostTarget,
+        svc: PortService,
+        modules: Iterable[str],
+        nvd_by_cve: dict[str, dict[str, Any]] | None = None,
+        module_metadata: dict[str, dict[str, Any]] | None = None,
+    ) -> list[CandidateModule]:
+        if svc.state != "open":
+            return []
+
+        nvd_map = nvd_by_cve or {}
+        metadata_map = _normalize_metadata_map(module_metadata or {})
+        profile = self._build_service_profile(target, svc)
+        cve_requirements = self._precompute_cve_requirements(profile, nvd_map)
+
+        self._dbg(
+            f"profile {target.ip}:{svc.port} family={svc.family.value} "
+            f"product='{_redact(profile.product_raw)}' ssh={profile.is_ssh_service} "
+            f"os={profile.os_key or '-'} svc_cves={sorted(profile.svc_cves)} "
+            f"product_tokens={sorted(profile.product_tokens)} "
+            f"clue_tokens={sorted(profile.clue_tokens)[:8]} "
+            f"min_score={self.min_score:.2f}"
+        )
 
         candidates: list[CandidateModule] = []
 
@@ -534,209 +1143,155 @@ class StrictCandidateMatcher:
             if not mod:
                 continue
             mod_lower = mod.lower()
-            mod_meta = metadata_map.get(mod, {})
-            module_type = str(mod_meta.get("module_type") or "").lower()
-            mod_cves = sorted(set(self._extract_module_cves(mod)) | {
-                str(cve).upper() for cve in mod_meta.get("cves", [])
-                if CVE_RE.fullmatch(str(cve))
-            })
-
-            # 3. CVE matching (evaluated early so explicit/NVD CVE hits can pass guards)
-            matched_cves = sorted(cve for cve in mod_cves if cve in svc_cves)
-            for cve in svc_cves:
-                if cve in matched_cves:
-                    continue
-                nvd_rec = nvd_map.get(cve)
-                if not nvd_rec:
-                    continue
-                desc_lower = str(nvd_rec.get("description") or "").lower()
-                nvd_cpe_tokens = self._cpe_product_tokens(nvd_rec.get("cpes") or [])
-                svc_product_matches_cve = (all_tokens and (all_tokens & nvd_cpe_tokens)) or (
-                    len(product_norm) >= 4 and product_norm in desc_lower
-                )
-                mod_references_cve_product = bool(
-                    nvd_cpe_tokens
-                    and any(_token_in_mod(tok, mod_lower) for tok in nvd_cpe_tokens)
-                )
-                if svc_product_matches_cve and mod_references_cve_product:
-                    matched_cves.append(cve)
-
-            # Skip example/test modules and session-dependent local exploits on port scans
-            if mod_lower.startswith("exploit/example/") and not matched_cves:
-                continue
-            if module_type == "local" and not matched_cves:
-                continue
-
-            if is_ssh_service and not matched_cves:
-                if any(_token_in_mod(tok, mod_lower) for tok in NON_SSH_NOISE_TOKENS):
-                    continue
-                if "/http/" in mod_lower or "/webapp/" in mod_lower:
-                    continue
-
-            declared_platforms = {str(p).lower() for p in mod_meta.get("platforms", [])}
-            known_platforms = {
-                "linux": {"linux", "unix"},
-                "bsd": {"bsd", "freebsd", "openbsd", "netbsd"},
-                "windows": {"windows", "win", "win32", "win64"},
-                "osx": {"osx", "macos", "darwin"},
-            }
-            recognized = declared_platforms & {
-                "linux", "unix", "bsd", "freebsd", "openbsd", "netbsd",
-                "windows", "win", "win32", "win64", "osx", "macos", "darwin",
-            }
-            compatible = known_platforms.get(os_key, set())
-            if compatible and recognized and not (declared_platforms & compatible):
-                continue
-
-            declared_arches = {
-                _normalize_architecture(str(arch))
-                for arch in mod_meta.get("architectures", [])
-                if str(arch).strip()
-            }
-            host_arch = (
-                _normalize_architecture(target.architecture)
-                if target.architecture and target.architecture_accuracy >= 80
-                else ""
+            mod_parts = _cached_module_segments(mod_lower)
+            mod_meta = metadata_map.get(mod_lower, metadata_map.get(mod.rstrip("/").lower(), {}))
+            module_type = _normalize_module_type(
+                str(mod_meta.get("module_type") or ""), mod_lower
             )
-            if host_arch and declared_arches and host_arch not in declared_arches:
+            check_support = _normalize_check_support(str(mod_meta.get("check_support") or ""))
+
+            ctx = ModuleEvalContext(
+                module=mod,
+                mod_lower=mod_lower,
+                mod_parts=mod_parts,
+                mod_meta=mod_meta,
+                module_type=module_type,
+                check_support=check_support,
+            )
+            ctx.matched_cves = self._resolve_matched_cves(profile, ctx, cve_requirements)
+
+            if not self._passes_hard_guards(target, svc, profile, ctx):
                 continue
 
-            # 1. Platform OS hard-block
-            if blocked_prefixes and any(mod_lower.startswith(p) for p in blocked_prefixes):
-                continue
+            token_hit_count = _multi_token_hit(profile.match_tokens, mod_lower, mod_parts)
+            clue_hit_count = _multi_token_hit(profile.clue_tokens, mod_lower, mod_parts)
+            product_hit = bool(token_hit_count > 0 or (profile.match_tokens & profile.cpe_tokens))
+            clue_hit = bool(clue_hit_count > 0 or (profile.clue_tokens & profile.cpe_tokens))
+            family_hit = bool(
+                profile.family_tokens
+                and (
+                    (profile.family_tokens & mod_parts)
+                    or any(tok in mod_lower for tok in profile.family_tokens if "/" in tok)
+                )
+            )
 
-            # 2. Product-exclusive token check (re-allowed only if a CVE matches)
-            mod_exclusive = {t for t in PRODUCT_EXCLUSIVE_TOKENS if t in mod_lower}
-            exclusive_mismatch = bool(mod_exclusive and not (mod_exclusive & svc_exclusive_tokens))
-
-            if exclusive_mismatch and not matched_cves:
-                continue
-
-            if _is_non_web_http_module(svc, mod_lower) and not matched_cves:
-                continue
-
-            # 4. Database sub-type gate
-            if svc.family == ServiceFamily.DATABASE and svc_db_subtype and not matched_cves:
-                mod_db_subtype = _detect_db_subtype(mod_lower)
-                if mod_db_subtype != svc_db_subtype:
+            # Identity gate
+            if profile.has_specific_identity:
+                if not ctx.matched_cves and not product_hit and not clue_hit:
+                    self._dbg_reject(
+                        ctx.module,
+                        f"identity gate (product_hit={product_hit} "
+                        f"clue_hit={clue_hit} family_hit={family_hit})",
+                    )
                     continue
-
-            # 5. Product, clue, and family hit signals
-            token_hit_count = _multi_token_hit(match_tokens, mod_lower)
-            clue_hit_count = _multi_token_hit(clue_tokens, mod_lower)
-            product_hit = bool(token_hit_count > 0 or (match_tokens & cpe_tokens))
-            clue_hit = bool(clue_hit_count > 0 or (clue_tokens & cpe_tokens))
-            family_hit = bool(family_tokens and any(_token_in_mod(tok, mod_lower) for tok in family_tokens))
-
-            # 6. Identity gate
-            if has_specific_identity:
-                if not matched_cves and not product_hit and not clue_hit:
+                if (
+                    profile.is_generic
+                    and not ctx.matched_cves
+                    and not clue_hit
+                    and token_hit_count < 2
+                ):
+                    self._dbg_reject(ctx.module, "generic product gate")
                     continue
-                if is_generic and not matched_cves and not clue_hit and token_hit_count < 2:
-                    continue
-            elif not matched_cves and not product_hit and not clue_hit:
+            elif not ctx.matched_cves and not product_hit and not clue_hit:
+                self._dbg_reject(ctx.module, "no identity and no evidence")
                 continue
 
-            # 7. Scoring
-            score = 0.0
-            reasons: list[str] = []
-            matched_cpes: list[str] = []
-
-            if matched_cves:
-                score += 40.0 * len(matched_cves)
-                reasons.append(f"CVE match: {', '.join(matched_cves)}")
+            # Scoring
+            if ctx.matched_cves:
+                ctx.score += 40.0 * len(ctx.matched_cves)
+                ctx.reasons.append(f"CVE match: {', '.join(ctx.matched_cves)}")
 
             if product_hit:
-                extra = max(0, token_hit_count - 1) * 5.0
-                score += 30.0 + extra
-                reasons.append(
+                ctx.score += 30.0 + max(0, token_hit_count - 1) * 5.0
+                ctx.reasons.append(
                     f"Product/CPE aligned with '{svc.product or svc.service_name}' "
                     f"({token_hit_count} token(s))"
                 )
             elif clue_hit:
-                extra = min(max(clue_hit_count - 1, 0) * 5.0, 10.0)
-                score += 20.0 + extra
-                reasons.append(f"Clue/NSE aligned ({clue_hit_count} token(s))")
+                ctx.score += 20.0 + min(max(clue_hit_count - 1, 0) * 5.0, 10.0)
+                ctx.reasons.append(f"Clue/NSE aligned ({clue_hit_count} token(s))")
             elif family_hit:
-                score += 20.0
-                reasons.append(f"Service family '{svc.family.value}' aligned")
+                ctx.score += 20.0
+                ctx.reasons.append(f"Service family '{svc.family.value}' aligned")
 
-            for cpe in svc.cpe:
+            for cpe in (svc.cpe or []):
                 cpe_lower = cpe.lower()
-                for tok in all_tokens | cpe_tokens:
-                    if tok and tok in cpe_lower and cpe not in matched_cpes:
-                        matched_cpes.append(cpe)
-            if matched_cpes:
-                score += 10.0
-                reasons.append(f"CPE evidence: {matched_cpes[0]}")
+                for tok in profile.all_tokens | profile.cpe_tokens:
+                    if tok and tok in cpe_lower and cpe not in ctx.matched_cpes:
+                        ctx.matched_cpes.append(cpe)
+            if ctx.matched_cpes:
+                ctx.score += 10.0
+                ctx.reasons.append(f"CPE evidence: {ctx.matched_cpes[0]}")
 
-            version_matched = ""
-            version_status = "unknown"
-            if svc.version and matched_cves:
-                relevant_records = [
-                    nvd_map[cve] for cve in matched_cves if cve in nvd_map
-                ]
-                version_status = _version_range_status(
-                    svc.version,
-                    relevant_records,
-                    svc.cpe,
+            if svc.version and ctx.matched_cves:
+                relevant_records = [nvd_map[cve] for cve in ctx.matched_cves if cve in nvd_map]
+                ctx.version_status = _version_range_status(
+                    svc.version, relevant_records, svc.cpe or []
                 )
-                if version_status == "affected":
-                    score += 25.0
-                    version_matched = svc.version.strip()
-                    reasons.append(
-                        f"Version '{svc.version.strip()}' confirmed by matching NVD CPE affected range"
+                if ctx.version_status == "affected":
+                    ctx.score += 25.0
+                    ctx.version_matched = svc.version.strip()
+                    ctx.reasons.append(
+                        f"Version '{svc.version.strip()}' confirmed by NVD CPE affected range"
                     )
-                elif version_status == "outside_range":
-                    score -= 10.0
-                    reasons.append(
-                        f"Version '{svc.version.strip()}' is outside the published NVD affected range"
+                elif ctx.version_status == "outside_range":
+                    ctx.score -= 10.0
+                    ctx.reasons.append(
+                        f"Version '{svc.version.strip()}' outside NVD affected range"
                     )
                 else:
-                    reasons.append(
-                        f"Version '{svc.version.strip()}' could not be confirmed against a matching NVD CPE"
+                    ctx.reasons.append(
+                        f"Version '{svc.version.strip()}' unconfirmed against NVD CPE"
                     )
 
-            if score < 20.0:
+            # Canary
+            if ctx.score > 0 and not (
+                ctx.matched_cves or product_hit or clue_hit or family_hit or ctx.matched_cpes
+            ):
+                self._dbg_reject(
+                    ctx.module,
+                    f"SCORE CANARY score={ctx.score:.2f} without evidence",
+                )
                 continue
 
-            prerequisites: list[str] = []
-            check_support = str(mod_meta.get("check_support") or "unknown").lower()
-            if check_support not in {"supported", "unsupported", "unknown"}:
-                check_support = "unknown"
+            if ctx.score < self.min_score:
+                self._dbg_reject(ctx.module, f"score {ctx.score:.2f} < {self.min_score:.2f}")
+                continue
+
             if module_type == "local":
-                prerequisites.append("Local exploit: requires an existing session")
+                ctx.prerequisites.append("Local exploit: requires an existing session")
             if mod_meta.get("privileged") is True:
-                prerequisites.append("Requires elevated privileges")
+                ctx.prerequisites.append("Requires elevated privileges")
             session_types = sorted({
-                str(value).strip().lower()
-                for value in mod_meta.get("session_types", [])
-                if str(value).strip()
+                str(v).strip().lower()
+                for v in (mod_meta.get("session_types") or [])
+                if str(v).strip()
             })
             if session_types:
-                prerequisites.append(
-                    "Required session type(s): " + ", ".join(session_types)
-                )
+                ctx.prerequisites.append("Required session type(s): " + ", ".join(session_types))
 
-            candidates.append(
-                CandidateModule(
-                    module=mod,
-                    target_ip=target.ip,
-                    port=svc.port,
-                    protocol=svc.protocol,
-                    score=round(score, 2),
-                    matched_cves=matched_cves,
-                    matched_cpes=matched_cpes,
-                    matched_product=svc.product or svc.service_name,
-                    matched_version=version_matched,
-                    version_status=version_status,
-                    module_type=module_type or "unknown",
-                    supports_check=check_support == "supported",
-                    check_support=check_support,
-                    reasons=reasons,
-                    prerequisites=prerequisites,
-                )
+            self._dbg(
+                f"ACCEPT {ctx.module} score={ctx.score:.2f} "
+                f"cves={ctx.matched_cves} p={product_hit} c={clue_hit} f={family_hit}"
             )
+
+            candidates.append(CandidateModule(
+                module=ctx.module,
+                target_ip=target.ip,
+                port=svc.port,
+                protocol=svc.protocol,
+                score=round(ctx.score, 2),
+                matched_cves=ctx.matched_cves,
+                matched_cpes=ctx.matched_cpes,
+                matched_product=svc.product or svc.service_name,
+                matched_version=ctx.version_matched,
+                version_status=ctx.version_status,
+                module_type=module_type or "unknown",
+                supports_check=ctx.check_support == "supported",
+                check_support=ctx.check_support,
+                reasons=ctx.reasons,
+                prerequisites=ctx.prerequisites,
+            ))
 
         candidates.sort(key=lambda c: (-c.score, c.module))
         return candidates[: self.max_candidates_per_port]
@@ -748,7 +1303,6 @@ class StrictCandidateMatcher:
         nvd_by_cve: dict[str, dict[str, Any]] | None = None,
         module_metadata: dict[str, dict[str, Any]] | None = None,
     ) -> list[CandidateModule]:
-        """Rank candidates across all hosts and open ports."""
         all_candidates: list[CandidateModule] = []
         module_list = list(modules)
         for target in targets:
@@ -756,9 +1310,7 @@ class StrictCandidateMatcher:
                 if svc.state == "open":
                     all_candidates.extend(
                         self.match_port(
-                            target,
-                            svc,
-                            module_list,
+                            target, svc, module_list,
                             nvd_by_cve=nvd_by_cve,
                             module_metadata=module_metadata,
                         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -15,6 +15,10 @@ class ServiceFamily(str, Enum):
     FTP = "ftp"
     MAIL = "mail"
     REMOTE_ACCESS = "remote_access"
+    DNS = "dns"
+    SNMP = "snmp"
+    LDAP = "ldap"
+    NTP = "ntp"
     OTHER = "other"
 
 
@@ -25,12 +29,18 @@ class VerdictStatus(str, Enum):
     NOT_VULNERABLE = "not_vulnerable"
 
 
+class VerdictConfidence(str, Enum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
 @dataclass
 class Clue:
     """An extracted or enriched observation that narrows target/module selection."""
 
-    source: str  # e.g., "nmap_sv", "nmap_nse", "shodan", "nvd", "followup"
-    kind: str  # e.g., "product", "version", "cpe", "os", "cve", "http_title", "port_group"
+    source: str
+    kind: str
     value: str
     confidence: float = 0.5
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -80,7 +90,7 @@ class HostTarget:
     architecture_accuracy: int = 0
     shodan_cves: list[str] = field(default_factory=list)
     shodan_tags: list[str] = field(default_factory=list)
-    ports: dict[str, PortService] = field(default_factory=dict)  # key: "{port}/{protocol}"
+    ports: dict[str, PortService] = field(default_factory=dict)
     clues: list[Clue] = field(default_factory=list)
 
     def port_key(self, port: int, protocol: str = "tcp") -> str:
@@ -100,6 +110,19 @@ class HostTarget:
         return grouped
 
 
+def _jsonify(value: Any) -> Any:
+    """Recursively coerce sets/frozensets/tuples to lists for JSON serialization."""
+    if isinstance(value, (set, frozenset, tuple)):
+        return [_jsonify(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _jsonify(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_jsonify(v) for v in value]
+    if isinstance(value, Enum):
+        return value.value
+    return value
+
+
 @dataclass
 class CandidateModule:
     """A scored Metasploit exploit candidate matched to a host and service."""
@@ -113,13 +136,17 @@ class CandidateModule:
     matched_cpes: list[str] = field(default_factory=list)
     matched_product: str = ""
     matched_version: str = ""
-    version_status: str = "unknown"  # affected, outside_range, or unknown
-    module_type: str = "unknown"  # remote, local, or unknown
+    version_status: str = "unknown"
+    module_type: str = "unknown"
     reasons: list[str] = field(default_factory=list)
     prerequisites: list[str] = field(default_factory=list)
     module_options: dict[str, str] = field(default_factory=dict)
     supports_check: bool = False
-    check_support: str = "unknown"  # supported when explicitly declared; otherwise unknown
+    check_support: str = "unknown"
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-safe dict representation; coerces sets/tuples/enums."""
+        return _jsonify(asdict(self))
 
 
 @dataclass
@@ -128,12 +155,28 @@ class VerificationVerdict:
 
     candidate: CandidateModule
     status: VerdictStatus
-    method: str  # e.g., "msf_check", "fallback_evidence"
-    confidence: str  # "high", "medium", "low"
-    summary: str
+    method: str
+    confidence: VerdictConfidence = VerdictConfidence.LOW
+    summary: str = ""
     evidence: list[str] = field(default_factory=list)
     raw_output: str = ""
     authorized_for_exploit: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status.value if isinstance(self.status, Enum) else str(self.status),
+            "method": self.method,
+            "confidence": (
+                self.confidence.value
+                if isinstance(self.confidence, Enum)
+                else str(self.confidence)
+            ),
+            "summary": self.summary,
+            "evidence": list(self.evidence),
+            "authorized_for_exploit": self.authorized_for_exploit,
+            "raw_output": self.raw_output,
+            "candidate": self.candidate.to_dict(),
+        }
 
 
 @dataclass
@@ -145,12 +188,10 @@ class PipelineConfig:
     lport: int = 4444
     output_dir: str = ""
     modules_file: str = ""
-    whitelist_file: str = ""
-    shodan_api_key: str = ""
-    nvd_api_key: str = ""
-    nvd_cache_ttl_hours: int = 24
-    max_candidates_per_port: int = 5
     msf_path: str = ""
     ruby_exec: bool = False
     dry_run: bool = False
     non_interactive: bool = False
+    include_nvd_in_report: bool = False
+    min_score: float = 20.0
+    max_candidates_per_port: int = 5

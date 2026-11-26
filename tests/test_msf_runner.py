@@ -91,6 +91,10 @@ API_TOKEN                     yes       API token
 """
         self.assertEqual(_missing_required_options(output, {"API_TOKEN": "  "}), ["API_TOKEN"])
 
+    def test_unreadable_option_schema_is_not_treated_as_no_required_options(self) -> None:
+        self.assertIsNone(_parse_required_options("Module loaded successfully"))
+        self.assertIsNone(_missing_required_options("Module loaded successfully", {}))
+
     def test_runner_skips_check_when_required_option_is_missing(self) -> None:
         calls = []
 

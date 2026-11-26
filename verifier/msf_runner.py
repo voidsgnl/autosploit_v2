@@ -130,10 +130,17 @@ def _classify_check_output(raw_text: str, returncode: int) -> tuple[str, Verdict
     if "optionvalidateerror" in text or re.search(r"(?:failed|unable) to validate\b", text):
         return "needs_config", None, "MSF module option validation failed"
 
+    if re.search(
+        r"(?:does not support|doesn't support|not supported|unsupported)\s+(?:the\s+)?check|"
+        r"undefined method ['\"]check['\"]|notimplementederror",
+        text,
+    ):
+        return "unsupported", None, "Module explicitly reports that its check method is unsupported"
+
     if returncode != 0:
         return "error", None, f"msfconsole exited with status {returncode}"
 
-    return "unsupported", None, "MSF check unsupported or returned no definitive status"
+    return "inconclusive", None, "MSF produced no definitive CheckCode; support or result is unknown"
 
 
 class MetasploitRunner:

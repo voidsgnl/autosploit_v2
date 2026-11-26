@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import unittest
 
-from core.models import VerdictStatus
-from verifier.msf_runner import (\n    _classify_check_output,\n    _missing_required_options,\n    _parse_required_options,\n)
+from core.models import CandidateModule, VerdictStatus
+from verifier.msf_runner import (\n    _classify_check_output,\n    _missing_required_options,\n    _parse_required_options,\n    MetasploitRunner,\n)
 
 
 class MetasploitCheckClassificationTests(unittest.TestCase):
@@ -85,6 +85,32 @@ SSL                           no        Use SSL
 API_TOKEN                     yes       API token
 """
         self.assertEqual(_missing_required_options(output, {"API_TOKEN": "  "}), ["API_TOKEN"])
+
+    def test_runner_skips_check_when_required_option_is_missing(self) -> None:
+        calls = []
+
+        def fake_runner(command, timeout):
+            calls.append(command)
+            return __import__("subprocess").CompletedProcess(
+                args=command,
+                returncode=0,
+                stdout="Name         Current Setting  Required  Description\\n"
+                       "----         ---------------  --------  -----------\\n"
+                       "API_TOKEN                     yes       API token\\n",
+                stderr="",
+            )
+
+        candidate = CandidateModule(
+            module="exploit/multi/http/example",
+            target_ip="192.0.2.10",
+            port=80,
+        )
+        runner = MetasploitRunner(msf_path="msfconsole", runner=fake_runner)
+        verdict = runner.verify_candidate(candidate)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(verdict.status, VerdictStatus.INCONCLUSIVE)
+        self.assertIn("API_TOKEN", verdict.summary)
 
 
 if __name__ == "__main__":

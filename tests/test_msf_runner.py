@@ -5,7 +5,12 @@ from __future__ import annotations
 import unittest
 
 from core.models import CandidateModule, VerdictStatus
-from verifier.msf_runner import (\n    _classify_check_output,\n    _missing_required_options,\n    _parse_required_options,\n    MetasploitRunner,\n)
+from verifier.msf_runner import (
+    _classify_check_output,
+    _missing_required_options,
+    _parse_required_options,
+    MetasploitRunner,
+)
 
 
 class MetasploitCheckClassificationTests(unittest.TestCase):
@@ -94,9 +99,9 @@ API_TOKEN                     yes       API token
             return __import__("subprocess").CompletedProcess(
                 args=command,
                 returncode=0,
-                stdout="Name         Current Setting  Required  Description\\n"
-                       "----         ---------------  --------  -----------\\n"
-                       "API_TOKEN                     yes       API token\\n",
+                stdout="Name         Current Setting  Required  Description\n"
+                       "----         ---------------  --------  -----------\n"
+                       "API_TOKEN                     yes       API token\n",
                 stderr="",
             )
 

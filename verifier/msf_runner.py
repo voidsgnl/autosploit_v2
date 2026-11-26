@@ -339,33 +339,42 @@ class MetasploitRunner:
         option_lines.extend(["show options", "exit -y"])
         option_output, option_code = self._execute_rc(option_lines)
         if option_code != 0:
-            return self.fallback.analyze(
-                candidate,
-                target=target,
-                service=service,
-                nvd_by_cve=nvd_by_cve,
-                reason_prefix="MSF option inspection failed; verification skipped",
+            summary = "MSF option inspection failed; verification was skipped"
+            return VerificationVerdict(
+                candidate=candidate,
+                status=VerdictStatus.INCONCLUSIVE,
+                method="msf_option_validation",
+                confidence="low",
+                summary=summary,
+                evidence=[summary],
+                raw_output=option_output,
             )
 
         missing_options = _missing_required_options(
             option_output, candidate.module_options or {}
         )
         if missing_options is None:
-            return self.fallback.analyze(
-                candidate,
-                target=target,
-                service=service,
-                nvd_by_cve=nvd_by_cve,
-                reason_prefix="MSF option schema could not be read; verification skipped",
+            summary = "MSF option schema could not be read; verification was skipped"
+            return VerificationVerdict(
+                candidate=candidate,
+                status=VerdictStatus.INCONCLUSIVE,
+                method="msf_option_validation",
+                confidence="low",
+                summary=summary,
+                evidence=[summary],
+                raw_output=option_output,
             )
         if missing_options:
             missing_text = ", ".join(missing_options)
-            return self.fallback.analyze(
-                candidate,
-                target=target,
-                service=service,
-                nvd_by_cve=nvd_by_cve,
-                reason_prefix=f"MSF check skipped; required module options are not configured: {missing_text}",
+            summary = f"MSF check skipped; required module options are not configured: {missing_text}"
+            return VerificationVerdict(
+                candidate=candidate,
+                status=VerdictStatus.INCONCLUSIVE,
+                method="msf_option_validation",
+                confidence="low",
+                summary=summary,
+                evidence=[summary],
+                raw_output=option_output,
             )
 
         rc_lines.extend(["check", "exit -y"])

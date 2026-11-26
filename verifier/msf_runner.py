@@ -143,6 +143,54 @@ def _classify_check_output(raw_text: str, returncode: int) -> tuple[str, Verdict
     return "inconclusive", None, "MSF produced no definitive CheckCode; support or result is unknown"
 
 
+def _parse_required_options(raw_text: str) -> set[str]:
+    """Extract required option names from the Metasploit 'show options' table."""
+    required: set[str] = set()
+    in_table = False
+    row_re = re.compile(r"^\\s*(\\S+)\\s+(.*?)\\s{2,}(yes|no)\\s{2,}.*$", re.IGNORECASE)
+    for line in (raw_text or "").splitlines():
+        lowered = line.lower()
+        if "name" in lowered and "current setting" in lowered and "required" in lowered:
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if not line.strip():
+            continue
+        if re.match(r"^\\s*\\+[-+]+\\s*$", line):
+            continue
+        match = row_re.match(line)
+        if not match:
+            # Stop at the next non-table section rather than guessing.
+            if required:
+                break
+            continue
+        name, _current, is_required = match.groups()
+        if is_required.lower() == "yes":
+            required.add(name.upper())
+    return required
+
+
+def _missing_required_options(
+    raw_text: str,
+    supplied: dict[str, str],
+) -> list[str]:
+    """Return required options that have no usable configured value.
+
+    RHOSTS/RHOST and RPORT are supplied by the target itself; every other
+    required option must be explicitly present in the existing module options.
+    """
+    built_in = {"RHOST", "RHOSTS", "RPORT"}
+    normalized = {
+        str(key).strip().upper(): str(value).strip()
+        for key, value in (supplied or {}).items()
+    }
+    return sorted(
+        name for name in _parse_required_options(raw_text)
+        if name not in built_in and not normalized.get(name)
+    )
+
+
 class MetasploitRunner:
     """Runs non-destructive check probes and authorized exploit execution via msfconsole."""
 
@@ -281,8 +329,35 @@ class MetasploitRunner:
         ]
         for opt_k, opt_v in (candidate.module_options or {}).items():
             rc_lines.append(f"set {_quote_rc_value(str(opt_k).upper())} {_quote_rc_value(str(opt_v))}")
-        rc_lines.extend(["check", "exit -y"])
+        # Inspect the module's actual option schema before running check.
+        # This uses the candidate's existing module_options mapping; no second
+        # configuration format is introduced.
+        option_lines = [line for line in rc_lines if line not in {"check", "exit -y"}]
+        option_lines.extend(["show options", "exit -y"])
+        option_output, option_code = self._execute_rc(option_lines)
+        if option_code != 0:
+            return self.fallback.analyze(
+                candidate,
+                target=target,
+                service=service,
+                nvd_by_cve=nvd_by_cve,
+                reason_prefix="MSF option inspection failed; verification skipped",
+            )
 
+        missing_options = _missing_required_options(
+            option_output, candidate.module_options or {}
+        )
+        if missing_options:
+            missing_text = ", ".join(missing_options)
+            return self.fallback.analyze(
+                candidate,
+                target=target,
+                service=service,
+                nvd_by_cve=nvd_by_cve,
+                reason_prefix=f"MSF check skipped; required module options are not configured: {missing_text}",
+            )
+
+        rc_lines.extend(["check", "exit -y"])
         output, code = self._execute_rc(rc_lines)
         label, direct_verdict, summary = _classify_check_output(output, code)
 

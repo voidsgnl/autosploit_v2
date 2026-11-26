@@ -143,7 +143,7 @@ def _classify_check_output(raw_text: str, returncode: int) -> tuple[str, Verdict
     return "inconclusive", None, "MSF produced no definitive CheckCode; support or result is unknown"
 
 
-def _parse_required_options(raw_text: str) -> set[str]:
+def _parse_required_options(raw_text: str) -> set[str] | None:
     """Extract required option names from the Metasploit 'show options' table."""
     required: set[str] = set()
     in_table = False
@@ -168,14 +168,14 @@ def _parse_required_options(raw_text: str) -> set[str]:
         name, _current, is_required = match.groups()
         if is_required.lower() == "yes":
             required.add(name.upper())
-    return required
+    return required if in_table else None
 
 
 def _missing_required_options(
     raw_text: str,
     supplied: dict[str, str],
-) -> list[str]:
-    """Return required options that have no usable configured value.
+ ) -> list[str] | None:
+    """Return missing required options, or None when the schema is unavailable.
 
     RHOSTS/RHOST and RPORT are supplied by the target itself; every other
     required option must be explicitly present in the existing module options.
@@ -185,8 +185,11 @@ def _missing_required_options(
         str(key).strip().upper(): str(value).strip()
         for key, value in (supplied or {}).items()
     }
+    required = _parse_required_options(raw_text)
+    if required is None:
+        return None
     return sorted(
-        name for name in _parse_required_options(raw_text)
+        name for name in required
         if name not in built_in and not normalized.get(name)
     )
 
@@ -347,6 +350,14 @@ class MetasploitRunner:
         missing_options = _missing_required_options(
             option_output, candidate.module_options or {}
         )
+        if missing_options is None:
+            return self.fallback.analyze(
+                candidate,
+                target=target,
+                service=service,
+                nvd_by_cve=nvd_by_cve,
+                reason_prefix="MSF option schema could not be read; verification skipped",
+            )
         if missing_options:
             missing_text = ", ".join(missing_options)
             return self.fallback.analyze(

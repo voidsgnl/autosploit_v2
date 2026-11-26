@@ -765,4 +765,3 @@ class StrictCandidateMatcher:
                     )
         all_candidates.sort(key=lambda c: (-c.score, c.target_ip, c.port, c.module))
         return all_candidates
-```[cite: 8]

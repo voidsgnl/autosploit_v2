@@ -216,22 +216,22 @@ def print_intel_table(targets: list) -> None:  # type: ignore[type-arg]
 
 
 def print_candidates_table(candidates: list) -> None:  # type: ignore[type-arg]
-    """Render ranked exploit candidates as a Rich table."""
+    """Render candidate metadata in a Rich table; matches are not verification results."""
     table = Table(
-        title="Ranked Exploit Candidates",
+        title="Candidate Matches (Unverified)",
         show_header=True,
         header_style="bold cyan",
         border_style="dim white",
         row_styles=["", "dim"],
         expand=False,
     )
-    table.add_column("Score", justify="right", no_wrap=True)
+    table.add_column("Match score", justify="right", no_wrap=True)
     table.add_column("Target", style="bold white", no_wrap=True)
     table.add_column("Module", style="bright_white")
     table.add_column("CVEs", style="cve")
     table.add_column("Version", style="dim white", no_wrap=True)
     table.add_column("Type", style="cyan", no_wrap=True)
-    table.add_column("Check", style="green", no_wrap=True)
+    table.add_column("Check method", style="green", no_wrap=True)
     table.add_column("Prerequisites", style="yellow")
 
     for cand in candidates:

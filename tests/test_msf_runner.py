@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 
 from core.models import CandidateModule, VerdictStatus
 from verifier.msf_runner import (
@@ -16,6 +17,17 @@ from verifier.msf_runner import (
 
 
 class MetasploitCheckClassificationTests(unittest.TestCase):
+    def test_preflight_timeout_explains_that_verification_was_skipped(self) -> None:
+        with patch("verifier.msf_runner.shutil.which", return_value="/usr/bin/msfconsole"), patch(
+            "verifier.msf_runner.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd="msfconsole --version", timeout=30),
+        ):
+            ok, detail = MetasploitRunner(msf_path="msfconsole").preflight_check()
+
+        self.assertFalse(ok)
+        self.assertIn("did not respond within 30s", detail)
+        self.assertIn("Metasploit checks were skipped", detail)
+
     def test_required_option_prompt_supplies_value_before_check(self) -> None:
         rc_contents = []
         def fake_runner(command, timeout):

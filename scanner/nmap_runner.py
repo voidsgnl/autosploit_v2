@@ -427,13 +427,15 @@ class IterativeNmapScanner:
                 script_csv = ",".join(scripts_key)
                 port_csv_f = ",".join(str(p) for p in sorted(port_list))
                 emit(f"[2/4] Clue follow-up on {ip}:{port_csv_f} -> {script_csv}")
+                follow_args = ["-sV", "-p", port_csv_f]
+                if 5432 in port_list:
+                    # PostgreSQL often hides its exact version from unauthenticated
+                    # startup probes. Try every Nmap version probe on that port.
+                    follow_args.append("--version-all")
+                follow_args.extend(["--script", script_csv, "--open"])
                 fup_xml = self._run_xml(
                     [ip],
-                    [
-                        "-sV", "-p", port_csv_f,
-                        "--script", script_csv,
-                        "--open",
-                    ],
+                    follow_args,
                     on_progress=on_progress,
                     stage=f"Clue follow-up {ip}:{port_csv_f} ({script_csv})",
                 )

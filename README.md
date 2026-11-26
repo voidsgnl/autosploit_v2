@@ -226,7 +226,8 @@ flowchart LR
 Each run writes a machine-readable `report_*.json` and a formatted
 `report_*.pdf` for analyst review.
 
-- **Default:** `~/.local/state/autosploit_v2`
+- **Default:** `./reports/<workspace>` inside the project, so reports remain visible when runs use `sudo`
+- **XDG state:** set `XDG_STATE_HOME` to use a custom state root
 - **Custom:** `--report-dir ./reports`
 - **PDF sections:** run summary, host reachability, discovered services, ranked module candidates,
   verification verdicts, authorized execution results, and run notes

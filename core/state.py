@@ -172,5 +172,8 @@ def resolve_output_dir(config: PipelineConfig) -> Path:
     """Resolve output artifact directory without interactive prompts."""
     if config.output_dir:
         return Path(config.output_dir).expanduser()
-    base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state")))
-    return base / "autosploit_v2" / (config.workspace or "default")
+    xdg_state_home = os.environ.get("XDG_STATE_HOME")
+    if xdg_state_home:
+        return Path(xdg_state_home).expanduser() / "autosploit_v2" / (config.workspace or "default")
+    reports_root = Path(__file__).resolve().parent.parent / "reports"
+    return reports_root / (config.workspace or "default")

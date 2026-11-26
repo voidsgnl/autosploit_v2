@@ -207,11 +207,7 @@ class MatcherTests(unittest.TestCase):
                 },
             },
         )
-        self.assertEqual(len(matched), 1)
-        self.assertEqual(matched[0].matched_cpes, svc.cpe)
-        self.assertEqual(matched[0].matched_cves, [])
-        self.assertEqual(matched[0].module_cves, ["CVE-2021-41773"])
-        self.assertTrue(any("CPE evidence" in reason for reason in matched[0].reasons))
+        self.assertEqual(matched, [])
 
     def test_clue_match_reports_the_specific_tokens_that_matched(self) -> None:
         target = HostTarget(ip="127.0.0.1")
@@ -247,6 +243,77 @@ class MatcherTests(unittest.TestCase):
             [],
         )
 
+    def test_web_runtime_cpe_does_not_match_unrelated_php_app_exploits(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(8080, "tcp")
+        svc.service_name = "http"
+        svc.extrainfo = "PHP 8.5.4"
+        svc.cpe = ["cpe:/a:php:php:8.5.4"]
+        svc.family = ServiceFamily.WEB
+        modules = [
+            "exploit/linux/http/dlink_command_php_exec_noauth",
+            "exploit/linux/http/glpi_htmlawed_php_injection",
+            "exploit/linux/http/ispconfig_lang_edit_php_code_injection",
+            "exploit/linux/http/pivotx_index_php_overwrite",
+            "exploit/multi/http/caidao_php_backdoor_exec",
+        ]
+
+        self.assertEqual(self.matcher.match_port(target, svc, modules), [])
+
+    def test_generic_web_clue_words_do_not_match_application_modules(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(4280, "tcp")
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.25"
+        svc.family = ServiceFamily.WEB
+        svc.add_clue(Clue(
+            source="nmap", kind="http_header",
+            value="PHPSESSID path=/; Cache-Control: no-cache, must-revalidate; Connection: close",
+        ))
+
+        self.assertEqual(
+            self.matcher.match_port(
+                target,
+                svc,
+                [
+                    "exploit/multi/php/jorani_path_trav",
+                    "exploit/multi/php/php_unserialize_zval_cookie",
+                    "exploit/linux/http/control_web_panel_api_cmd_exec",
+                    "exploit/multi/browser/java_rmi_connection_impl",
+                    "exploit/unix/webapp/cakephp_cache_corruption",
+                    "exploit/unix/webapp/mambo_cache_lite",
+                ],
+            ),
+            [],
+        )
+
+    def test_known_module_cves_do_not_match_wrong_apache_version_by_name_alone(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(4280, "tcp")
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.25"
+        svc.cpe = ["cpe:/a:apache:http_server:2.4.25"]
+        svc.family = ServiceFamily.WEB
+        svc.add_clue(Clue(
+            source="nmap_nse", kind="http_header",
+            value="Server: Apache/2.4.25 (Debian)",
+        ))
+        modules = [
+            "exploit/multi/http/apache_mod_cgi_bash_env_exec",
+            "exploit/multi/http/apache_normalize_path_rce",
+        ]
+        metadata = {
+            modules[0]: {"cves": ["CVE-2014-6271", "CVE-2014-6278"]},
+            modules[1]: {"cves": ["CVE-2021-41773", "CVE-2021-42013"]},
+        }
+
+        self.assertEqual(
+            self.matcher.match_port(target, svc, modules, module_metadata=metadata),
+            [],
+        )
+
     def test_database_subtype_and_linux_platform_isolation(self) -> None:
         target = HostTarget(ip="127.0.0.1", os_name="Linux", os_accuracy=95)
         pg_svc = target.get_or_create_port(5432, "tcp")
@@ -254,6 +321,7 @@ class MatcherTests(unittest.TestCase):
         pg_svc.product = "PostgreSQL DB"
         pg_svc.version = "15.4"
         pg_svc.family = ServiceFamily.DATABASE
+        pg_svc.nse_cves = ["CVE-2007-3280"]
 
         modules = [
             "exploit/aix/rpc_cmsd_opcode21",
@@ -262,9 +330,38 @@ class MatcherTests(unittest.TestCase):
             "exploit/linux/postgres/postgres_payload",
         ]
 
-        ranked = self.matcher.match_port(target, pg_svc, modules)
+        ranked = self.matcher.match_port(
+            target,
+            pg_svc,
+            modules,
+            module_metadata={
+                "exploit/linux/postgres/postgres_payload": {
+                    "cves": ["CVE-2007-3280"],
+                },
+            },
+        )
         matched_names = [c.module for c in ranked]
         self.assertEqual(matched_names, ["exploit/linux/postgres/postgres_payload"])
+
+    def test_cve_year_in_http_date_does_not_match_module_tokens(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(8081, "tcp")
+        svc.service_name = "http"
+        svc.product = "Golang net/http server"
+        svc.cpe = ["cpe:/a:golang:go"]
+        svc.family = ServiceFamily.WEB
+        svc.add_clue(Clue(
+            source="nmap", kind="http_header", value="Date: Thu, 26 Nov 2026 12:16:15 GMT",
+        ))
+
+        self.assertEqual(
+            self.matcher.match_port(
+                target,
+                svc,
+                ["exploit/linux/http/example_cve_2026_12345"],
+            ),
+            [],
+        )
 
 
     def test_freebsd_target_is_not_misclassified_as_linux(self) -> None:

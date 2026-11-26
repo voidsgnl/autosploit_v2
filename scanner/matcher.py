@@ -67,6 +67,26 @@ STOPWORDS: frozenset[str] = frozenset({
     "rhel",
     "alpine",
     "kali",
+    "content",
+    "type",
+    "request",
+    "response",
+    "method",
+    "header",
+    "date",
+    "default",
+    "page",
+    "path",
+    "cookie",
+    "control",
+    "connection",
+    "close",
+    "cache",
+    "expires",
+    "pragma",
+    "revalidate",
+    "must",
+    "no",
 })
 
 CLUE_TOKEN_KINDS: frozenset[str] = frozenset({
@@ -415,6 +435,20 @@ GENERIC_PRODUCT_PATTERNS: tuple[str, ...] = (
     "unknown",
     "tcpwrapped",
 )
+
+# These CPEs identify a web runtime, not the application served over HTTP.
+WEB_RUNTIME_CPE_IDENTITIES: frozenset[tuple[str, str]] = frozenset({
+    ("php", "php"),
+    ("golang", "go"),
+    ("python", "python"),
+    ("ruby", "ruby"),
+    ("perl", "perl"),
+    ("oracle", "jdk"),
+    ("openjdk", "jdk"),
+})
+WEB_RUNTIME_TOKENS: frozenset[str] = frozenset({
+    token for identity in WEB_RUNTIME_CPE_IDENTITIES for token in identity
+})
 
 # ── module_type / check_support normalization ───────────────────────────────
 _KNOWN_MODULE_TYPES: frozenset[str] = frozenset({
@@ -774,7 +808,11 @@ def _tokens_from_text(text: str, min_len: int = 3) -> set[str]:
         return set()
     return {
         tok for tok in SEGMENT_SPLIT_RE.split(text.lower())
-        if len(tok) >= min_len and tok not in STOPWORDS
+        if (
+            len(tok) >= min_len
+            and tok not in STOPWORDS
+            and not (tok.isdigit() and len(tok) == 4 and tok.startswith(("19", "20")))
+        )
     }
 
 
@@ -1142,6 +1180,20 @@ class StrictCandidateMatcher:
         )
 
         candidates: list[CandidateModule] = []
+        service_cpe_ids = [
+            identity for identity in (_cpe23_identity(cpe) for cpe in (svc.cpe or []))
+            if identity
+        ]
+        runtime_only_cpe = bool(
+            svc.family == ServiceFamily.WEB
+            and not profile.product_raw
+            and service_cpe_ids
+            and len(service_cpe_ids) == len(svc.cpe or [])
+            and all(
+                (vendor, product) in WEB_RUNTIME_CPE_IDENTITIES
+                for _, vendor, product in service_cpe_ids
+            )
+        )
 
         for raw_mod in modules:
             mod = str(raw_mod or "").strip()
@@ -1174,9 +1226,19 @@ class StrictCandidateMatcher:
             clue_hit_tokens = _matching_module_tokens(
                 profile.clue_tokens, mod_lower, mod_parts,
             )
+            if svc.family == ServiceFamily.WEB:
+                clue_hit_tokens = [
+                    token for token in clue_hit_tokens
+                    if token not in WEB_RUNTIME_TOKENS
+                ]
             token_hit_count = len(product_hit_tokens)
             clue_hit_count = len(clue_hit_tokens)
-            module_cpes = [
+            specific_clue_hit = any(
+                token not in profile.product_tokens
+                and token not in WEB_RUNTIME_TOKENS
+                for token in clue_hit_tokens
+            )
+            module_cpes = [] if runtime_only_cpe else [
                 cpe for cpe in (svc.cpe or [])
                 if any(
                     len(token) >= 3
@@ -1258,6 +1320,36 @@ class StrictCandidateMatcher:
                     ctx.reasons.append(
                         f"Version '{svc.version.strip()}' unconfirmed against NVD CPE"
                     )
+
+            # A service brand alone is too broad to recommend an exploit module
+            # (for example, any PostgreSQL module for any PostgreSQL listener).
+            # Keep candidates only when the target supplied a CVE or meaningful
+            # service clue, multiple product-specific tokens align, or NVD
+            # confirms the observed version is in the affected range.
+            if (
+                svc.family == ServiceFamily.DATABASE
+                and not ctx.matched_cves
+                and not specific_clue_hit
+                and token_hit_count < 2
+                and ctx.version_status != "affected"
+            ):
+                self._dbg_reject(ctx.module, "database identity alone is insufficient evidence")
+                continue
+            module_cves = set(self._extract_module_cves(ctx.module)) | {
+                str(cve).upper()
+                for cve in (mod_meta.get("cves") or [])
+                if CVE_RE.fullmatch(str(cve))
+            }
+            if (
+                module_cves
+                and svc.version
+                and not profile.svc_cves
+                and not specific_clue_hit
+                and token_hit_count < 2
+                and ctx.version_status != "affected"
+            ):
+                self._dbg_reject(ctx.module, "known module CVE lacks target-specific evidence")
+                continue
 
             # Canary
             if ctx.score > 0 and not (

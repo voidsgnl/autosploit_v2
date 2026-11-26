@@ -21,6 +21,7 @@ from verifier.fallback_analyzer import FallbackEvidenceAnalyzer
 
 
 MODULE_PATH_RE = re.compile(r"^exploit/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+$")
+MSF_PREFLIGHT_TIMEOUT_SECONDS = 30
 SESSION_OPENED_RE = re.compile(
     r"\b(?:meterpreter|command shell|shell)\s+session\s+\d+\s+opened\b",
     re.IGNORECASE,
@@ -359,7 +360,7 @@ class MetasploitRunner:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=30,
+                timeout=MSF_PREFLIGHT_TIMEOUT_SECONDS,
                 check=False,
             )
             version_line = (proc.stdout or proc.stderr or "").strip().splitlines()[0] if (proc.stdout or proc.stderr) else ""
@@ -367,7 +368,12 @@ class MetasploitRunner:
         except FileNotFoundError:
             return False, f"msfconsole binary not executable: '{binary}'"
         except subprocess.TimeoutExpired:
-            return False, f"msfconsole --version timed out (binary: '{binary}')"
+            return False, (
+                f"msfconsole --version did not respond within "
+                f"{MSF_PREFLIGHT_TIMEOUT_SECONDS}s (binary: '{binary}'); "
+                "Metasploit checks were skipped. If this is the first run, "
+                "let Metasploit finish initializing and retry."
+            )
         except OSError as exc:
             return False, f"OS error launching msfconsole: {exc}"
 

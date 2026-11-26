@@ -29,8 +29,13 @@ class MetasploitCheckClassificationTests(unittest.TestCase):
                 self.assertEqual(label, expected)
                 self.assertIsNone(verdict)
 
-    def test_missing_check_result_is_unsupported_or_unknown_not_safe(self) -> None:
+    def test_missing_check_result_is_inconclusive_not_unsupported_or_safe(self) -> None:
         label, verdict, _ = _classify_check_output("Module loaded", 0)
+        self.assertEqual(label, "inconclusive")
+        self.assertIsNone(verdict)
+
+    def test_explicit_unsupported_check_is_distinguished(self) -> None:
+        label, verdict, _ = _classify_check_output("This module does not support check", 0)
         self.assertEqual(label, "unsupported")
         self.assertIsNone(verdict)
 

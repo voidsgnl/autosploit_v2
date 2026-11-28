@@ -14,7 +14,7 @@ from core.models import (
 
 
 class FallbackEvidenceAnalyzer:
-    """Evaluates local NSE/banner clues, Shodan indicators, and NVD data into a verdict."""
+    """Evaluates local NSE/banner clues and NVD data into a verdict."""
 
     def analyze(
         self,
@@ -48,11 +48,6 @@ class FallbackEvidenceAnalyzer:
         if service and service.nse_scripts:
             script_names = ", ".join(sorted(service.nse_scripts.keys()))
             evidence.append(f"NSE scripts observed on {service.port}/{service.protocol}: {script_names}")
-
-        if target and target.shodan_cves:
-            overlap = [c for c in candidate.matched_cves if c in {x.upper() for x in target.shodan_cves}]
-            if overlap:
-                evidence.append(f"Shodan host record also flagged: {', '.join(overlap)}")
 
         if candidate.prerequisites:
             evidence.extend(f"Prerequisite note: {p}" for p in candidate.prerequisites)

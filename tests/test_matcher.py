@@ -178,6 +178,35 @@ class MatcherTests(unittest.TestCase):
         ranked = self.matcher.match_port(target, svc, modules)
         self.assertEqual(ranked, [])
 
+    def test_generic_get_token_does_not_match_unrelated_web_exploits(self) -> None:
+        target = HostTarget(ip="192.0.2.80")
+        svc = target.get_or_create_port(80, "tcp")
+        svc.service_name = "http"
+        svc.product = "Apache httpd 2.4.41"
+        svc.family = ServiceFamily.WEB
+        svc.add_clue(Clue(source="nmap", kind="http_title", value="GET /index.html"))
+
+        ranked = self.matcher.match_port(target, svc, [
+            "exploit/linux/http/epmp1000_get_chart_cmd_shell",
+            "exploit/multi/http/get_simple_cms_upload_exec",
+        ])
+        self.assertEqual(ranked, [])
+
+    def test_generic_ssh_protocol_token_does_not_match_unrelated_ssh_exploits(self) -> None:
+        target = HostTarget(ip="192.0.2.81")
+        svc = target.get_or_create_port(22, "tcp")
+        svc.service_name = "ssh"
+        svc.product = "OpenSSH"
+        svc.version = "8.2p1"
+        svc.family = ServiceFamily.SSH
+        svc.add_clue(Clue(source="nmap", kind="banner", value="SSH-2.0-OpenSSH_8.2p1"))
+
+        ranked = self.matcher.match_port(target, svc, [
+            "exploit/linux/ssh/ceragon_ssh_auth_bypass",
+            "exploit/linux/ssh/exagrid_ssh_rce",
+        ])
+        self.assertEqual(ranked, [])
+
     def test_service_cpe_is_not_credited_to_unrelated_modules(self) -> None:
         target = HostTarget(ip="127.0.0.1")
         svc = target.get_or_create_port(80, "tcp")
@@ -494,19 +523,6 @@ class MatcherTests(unittest.TestCase):
 
         modules = ["exploit/unix/webapp/wordpress_plugin_upload"]
         self.assertEqual(self.matcher.match_port(target, svc, modules), [])
-
-    def test_host_wide_cve_is_not_assigned_to_every_service(self) -> None:
-        target = HostTarget(ip="192.0.2.12")
-        target.shodan_cves = ["CVE-2021-41773"]
-        svc = target.get_or_create_port(22, "tcp")
-        svc.service_name = "ssh"
-        svc.product = "OpenSSH"
-        svc.version = "9.2"
-        svc.family = ServiceFamily.SSH
-
-        modules = ["exploit/multi/http/apache_normalize_path_rce"]
-        self.assertEqual(self.matcher.match_port(target, svc, modules), [])
-
 
 if __name__ == "__main__":
     unittest.main()

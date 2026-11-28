@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "autosploit-v2"
 version = "2.0.0"
-description = "Modular security analysis and verification pipeline using Nmap, Shodan, NVD 2.0, and Metasploit."
+description = "Modular security analysis and verification pipeline using Nmap, NVD 2.0, and Metasploit."
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31.0",

@@ -9,6 +9,9 @@ from core.models import Clue, HostTarget, PortService, ServiceFamily
 
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+DVWA_TITLE_RE = re.compile(r"(?:damn\s+vulnerable\s+web\s+application|\bdvwa\b)", re.IGNORECASE)
+DVWA_VERSION_RE = re.compile(r"\bdvwa\b\D{0,8}v?(\d+(?:\.\d+)+)", re.IGNORECASE)
+DVWA_SECURITY_RE = re.compile(r"\bsecurity=([^;\s]+)", re.IGNORECASE)
 CPE_RE = re.compile(
     r"\bcpe:(?:2\.3:[aho]|/[aho]):[^\s\"'<>]+",
     re.IGNORECASE,
@@ -180,6 +183,44 @@ class ClueEngine:
                         )
                     )
 
+        if svc.family == ServiceFamily.WEB:
+            title = str((svc.nse_scripts or {}).get("http-title") or "")
+            headers = str((svc.nse_scripts or {}).get("http-headers") or "")
+            if DVWA_TITLE_RE.search(title):
+                version_match = DVWA_VERSION_RE.search(title)
+                metadata = {"application": "DVWA"}
+                if version_match:
+                    metadata["version"] = version_match.group(1)
+                svc.add_clue(Clue(
+                    source="nmap_nse",
+                    kind="web_application",
+                    value="DVWA",
+                    confidence=0.99,
+                    metadata=metadata,
+                ))
+                security_match = DVWA_SECURITY_RE.search(headers)
+                if security_match:
+                    svc.add_clue(Clue(
+                        source="nmap_nse",
+                        kind="web_app_setting",
+                        value=f"security={security_match.group(1)}",
+                        confidence=0.99,
+                        metadata={"application": "DVWA"},
+                    ))
+            cookie_probe = str((svc.nse_scripts or {}).get("http-cookie-flags") or "").lower()
+            for fragment, setting in (
+                ("httponly flag not set", "session cookie missing HttpOnly"),
+                ("secure flag not set and https in use", "session cookie missing Secure over HTTPS"),
+            ):
+                if fragment in cookie_probe:
+                    svc.add_clue(Clue(
+                        source="nmap_nse",
+                        kind="web_app_setting",
+                        value=setting,
+                        confidence=0.95,
+                        metadata={"application": "DVWA", "script": "http-cookie-flags"},
+                    ))
+
         if target.os_name:
             target.clues.append(
                 Clue(
@@ -209,7 +250,9 @@ class ClueEngine:
 
         if svc.family == ServiceFamily.WEB:
             # HTTP method information helps characterize reachable web surfaces.
-            scripts.append("http-methods")
+            scripts.extend(["http-methods", "http-enum"])
+            if DVWA_TITLE_RE.search(combined):
+                scripts.extend(["http-cookie-flags", "http-security-headers"])
             if "wordpress" in combined:
                 scripts.append("http-enum")
             if svc.port == 443 or "https" in combined or "ssl" in combined:
@@ -217,7 +260,10 @@ class ClueEngine:
             if "wordpress" in combined:
                 scripts.append("http-wordpress-enum")
         elif svc.family == ServiceFamily.SMB:
-            scripts.extend(["smb-os-discovery", "smb-protocols"])
+            scripts.extend([
+                "smb-os-discovery", "smb-protocols", "smb-security-mode",
+                "smb-enum-shares", "smb-enum-users",
+            ])
         elif svc.family == ServiceFamily.DATABASE:
             if "mysql" in combined or svc.port == 3306:
                 scripts.append("mysql-info")
@@ -246,7 +292,7 @@ class ClueEngine:
         elif svc.family == ServiceFamily.REMOTE_ACCESS and (
             "rdp" in combined or svc.port == 3389
         ):
-            scripts.append("rdp-enum-encryption")
+            scripts.extend(["rdp-enum-encryption", "rdp-ntlm-info"])
 
         return list(dict.fromkeys(scripts))
 
@@ -261,8 +307,6 @@ class ClueEngine:
             seen.setdefault(key, key)
 
         for target in targets:
-            for cve in target.shodan_cves:
-                _add(cve)
             for clue in target.clues:
                 if clue.kind == "cve":
                     _add(clue.value)

@@ -40,8 +40,8 @@ AutoSploit v2 discovers network services, correlates service and threat-intellig
 
 ### 🧠 Intelligence
 
-- Optional Shodan host enrichment
-- NVD 2.0 CVE and affected-range lookup
+- NVD 2.0 lookup by observed CVE and precise product/version CPE
+- NVD affected-version range correlation
 - Product, version, CPE, and CVE correlation
 - TTL-based local NVD caching
 
@@ -78,7 +78,7 @@ AutoSploit v2 discovers network services, correlates service and threat-intellig
 - Metasploit Framework for live verification
 - Linux or a Linux-compatible environment
 - `sudo` for operations that require elevated privileges
-- Optional Shodan and NVD API keys
+- Optional NVD API key
 
 ## 🚀 Quick Start
 
@@ -105,7 +105,6 @@ cp .env.example .env
 
 ```dotenv
 # .env
-SHODAN_API_KEY=your_shodan_key
 NVD_API_KEY=your_nvd_key
 ```
 
@@ -126,6 +125,40 @@ The launcher loads `.env`, uses `.venv/bin/python` when available, and re-launch
 ```bash
 sudo ./start.sh -t 192.168.1.10 --dry-run
 ```
+
+### Choose scan depth
+
+```bash
+# Faster discovery across the 100 most common TCP ports
+sudo ./start.sh -t 192.168.1.10 --scan-profile quick --dry-run
+
+# Broader discovery across all TCP ports, with longer Nmap timeouts
+sudo ./start.sh -t 192.168.1.10 --scan-profile thorough --dry-run
+```
+
+The default `standard` profile scans Nmap's top 1000 TCP ports. An explicit
+`--ports` value overrides the profile's port scope. Thorough scans can take
+substantially longer, especially across filtered networks.
+
+Add `--udp-scan` to also scan Nmap's top 50 UDP ports and identify UDP service
+versions. UDP scans are slower and may report `open|filtered` when the target
+does not return a response.
+
+Service probing uses version detection, Nmap's default scripts, OS fingerprinting,
+and scoped follow-up scripts. Add `--aggressive-scan` to use Nmap's `-A` mode,
+which also enables traceroute.
+
+### Opt in to targeted vulnerability probes
+
+```bash
+sudo ./start.sh -t 192.168.1.10 --vuln-checks
+```
+
+`--vuln-checks` enables a limited allowlist of service-specific Nmap NSE checks
+when the scan identifies a matching product. These checks send active probes,
+including when `--dry-run` is set (that flag controls Metasploit verification and
+execution). AutoSploit reports when no check matched or when a target was
+skipped; it does not run Nmap's broad `vuln` script category.
 
 ### Scan a CIDR range
 
@@ -174,6 +207,11 @@ sudo ./start.sh \
 ```
 
 Remove `--dry-run` only after confirming authorization and reviewing the selected modules.
+After a separately approved exploit opens a session, AutoSploit attempts the
+post-session commands from the workflow (`sysinfo`, `getuid`, `ipconfig`,
+`hashdump`, and `post/multi/recon/local_exploit_suggester`) in the same
+Metasploit process. Commands that do not apply to the session type or target OS
+may report an error; Metasploit output is included in the session report.
 
 ## 🧭 Command Reference
 
@@ -182,6 +220,10 @@ Remove `--dry-run` only after confirming authorization and reviewing the selecte
 | `-t, --target` | IP, hostname, comma-separated targets, or CIDR range |
 | `-T, --targets-file` | File containing targets; `#` lines are comments |
 | `-p, --ports` | Ports or ranges to scan; defaults to Nmap's top 1000 |
+| `--scan-profile` | Nmap depth: `quick` (top 100), `standard` (top 1000), or `thorough` (all TCP ports with longer timeouts) |
+| `--udp-scan` | Also scan and identify Nmap's top 50 UDP ports; this can take several minutes |
+| `--aggressive-scan` | Use Nmap `-A` during service probing, including default scripts and traceroute |
+| `--vuln-checks` | Opt in to allowlisted service-specific Nmap vulnerability probes |
 | `--os-detection` | Run Nmap OS fingerprinting (default) |
 | `--no-os-detection` | Skip Nmap OS fingerprinting |
 | `--max-hosts` | Maximum CIDR hosts to expand; default `4096` |
@@ -213,12 +255,14 @@ Display the complete built-in help:
 ```mermaid
 flowchart LR
     A[Target Resolution] --> B[Nmap Discovery]
-    B --> C[Shodan / NVD Enrichment]
-    C --> D[Strict Module Matching]
-    D --> E[Check / Fallback Analysis]
-    E --> F[Authorization Gate]
-    F --> G[Optional Execution]
-    G --> H[JSON and PDF Session Reports]
+    B --> C[NVD Enrichment]
+    C --> D[MSF Search by CVE and Product]
+    D --> E[Strict Module Matching]
+    E --> F[Check / Evidence Fallback]
+    F --> G[Authorization Gate]
+    G --> H[Configure RHOSTS / LHOST / Payload]
+    H --> I[Authorized Execution and Post-Session Checks]
+    I --> J[JSON and PDF Session Reports]
 ```
 
 ## 📊 Session Reports
@@ -243,10 +287,18 @@ The default settings live in [config/defaults.json](config/defaults.json).
 Metasploit module options can be supplied globally with repeated
 `--msf-option NAME=VALUE` flags or the `msf_options` object, and per-module with
 `--msf-module-option MODULE:NAME=VALUE` or the `msf_module_options` object in
-`config/defaults.json`. Per-module values override global values. AutoSploit sets target options
-from the scanned host and port, and applies configured `LHOST`/`LPORT` and
-module options during verification and authorized execution after checking each
-module's supported option names.
+`config/defaults.json`. Per-module values override global values. Before matching,
+AutoSploit uses Metasploit's native `search cve:... type:exploit`,
+`search name:... type:exploit platform:...`, and `search type:exploit platform:...`
+queries based on discovered CVEs, products, and OS fingerprints, then adds those
+results to its local module inventory. The strict matcher ranks those platform
+results against the discovered service evidence. During verification and
+authorized execution, it sets `RHOSTS`/`RPORT`, selects the route's local address
+for `LHOST`, and chooses a compatible reverse TCP payload from the target's OS
+and architecture clues when Metasploit exposes one. Explicit `LHOST`, `PAYLOAD`,
+and module options override these automatic choices. Metasploit search's `Check`
+column is retained; modules marked `No` go directly to evidence-based fallback
+instead of relying on an unsupported `check` command.
 Required options that have neither a Metasploit default nor a configured value
 are requested interactively with their Metasploit descriptions before the
 check. Leaving a value blank skips the check; non-interactive runs report the

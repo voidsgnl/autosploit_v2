@@ -41,6 +41,24 @@ THEME = Theme(
 console = Console(theme=THEME, highlight=False)
 
 
+def _web_application_label(service: object) -> str:
+    clues = getattr(service, "clues", []) or []
+    apps: list[str] = []
+    settings: list[str] = []
+    for clue in clues:
+        if clue.kind == "web_application":
+            version = str(clue.metadata.get("version") or "").strip()
+            label = f"{clue.value} {version}".strip()
+            if label not in apps:
+                apps.append(label)
+        elif clue.kind == "web_app_setting" and clue.value not in settings:
+            settings.append(clue.value)
+    result = "; ".join(apps)
+    if settings:
+        result = f"{result} ({', '.join(settings)})" if result else ", ".join(settings)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Progress builders (spinner for discovery, rich bar for bounded stages)
 # ---------------------------------------------------------------------------
@@ -189,6 +207,7 @@ def print_intel_table(targets: list) -> None:  # type: ignore[type-arg]
     table.add_column("Port", justify="right", style="bold cyan", no_wrap=True)
     table.add_column("Service", style="white", no_wrap=True)
     table.add_column("Product / Version", style="bright_white")
+    table.add_column("Web application", style="bright_white")
     table.add_column("CVEs", style="cve")
 
     for host in targets:
@@ -206,6 +225,7 @@ def print_intel_table(targets: list) -> None:  # type: ignore[type-arg]
                         f"{svc.port}/{svc.protocol}",
                         Text(svc.state, style="dim"),
                         "",
+                        "",
                         "-",
                     )
             else:
@@ -215,7 +235,7 @@ def print_intel_table(targets: list) -> None:  # type: ignore[type-arg]
                     "down": "Nmap reports host is down",
                     "no_response": "no response; host may be down or filtered",
                 }.get(reachability, "no open services reported")
-                table.add_row(host_label, "-", Text(message, style="dim"), "", "-")
+                table.add_row(host_label, "-", Text(message, style="dim"), "", "", "-")
             continue
         for idx, svc in enumerate(services):
             port_str = f"{svc.port}/{getattr(svc, 'protocol', 'tcp')}"
@@ -228,6 +248,7 @@ def print_intel_table(targets: list) -> None:  # type: ignore[type-arg]
                 port_str,
                 getattr(svc, "service_name", ""),
                 banner,
+                _web_application_label(svc),
                 cves,
             )
 
@@ -316,6 +337,7 @@ def print_verdicts_table(verdicts: list) -> None:  # type: ignore[type-arg]
     table.add_column("Conf", style="cyan", no_wrap=True)
     table.add_column("Method", style="dim white", no_wrap=True)
     table.add_column("Module", style="bright_white")
+    table.add_column("Result detail", ratio=2)
 
     for v in verdicts:
         cand = v.candidate
@@ -328,6 +350,7 @@ def print_verdicts_table(verdicts: list) -> None:  # type: ignore[type-arg]
             v.confidence,
             v.method,
             cand.module,
+            v.summary or "No verification summary was recorded.",
         )
 
     console.print(table)

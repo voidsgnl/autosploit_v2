@@ -13,7 +13,7 @@ class FallbackAnalyzerTests(unittest.TestCase):
         self.analyzer = FallbackEvidenceAnalyzer()
 
     def test_likely_vulnerable_with_cve_and_nvd_corroboration(self) -> None:
-        target = HostTarget(ip="10.0.0.12", shodan_cves=["CVE-2017-0144"])
+        target = HostTarget(ip="10.0.0.12")
         svc = target.get_or_create_port(445, "tcp")
         svc.service_name = "microsoft-ds"
         svc.product = "Samba"

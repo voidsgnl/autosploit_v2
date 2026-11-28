@@ -12,6 +12,9 @@ from core.models import CandidateModule, HostTarget, PortService, ServiceFamily
 
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+CVE_MODULE_PATH_RE = re.compile(
+    r"\bcve[_-](\d{4})[_-](\d{4,7})\b", re.IGNORECASE,
+)
 VERSION_TOKEN_RE = re.compile(r"v?\d+(?:\.\d+){1,3}", re.IGNORECASE)
 SEGMENT_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 MODULE_PART_SPLIT_RE = re.compile(r"[/_.-]+")
@@ -87,6 +90,9 @@ STOPWORDS: frozenset[str] = frozenset({
     "revalidate",
     "must",
     "no",
+    # Protocol/HTTP syntax tokens are common in banners and unrelated module names.
+    "get",
+    "ssh",
 })
 
 CLUE_TOKEN_KINDS: frozenset[str] = frozenset({
@@ -713,7 +719,7 @@ def _detect_db_subtype(text: str) -> str:
 
 
 def _infer_host_os_key(target: HostTarget) -> str:
-    os_text = f"{target.os_name} {' '.join(target.shodan_tags)}".lower()
+    os_text = target.os_name.lower()
     if any(k in os_text for k in ("freebsd", "openbsd", "netbsd", "dragonfly")):
         return "bsd"
     if any(k in os_text for k in (
@@ -898,7 +904,13 @@ class StrictCandidateMatcher:
     # ── static helpers ──────────────────────────────────────────────────────
     @staticmethod
     def _extract_module_cves(module_path: str) -> list[str]:
-        return list(dict.fromkeys(m.group(0).upper() for m in CVE_RE.finditer(module_path or "")))
+        text = module_path or ""
+        found = [m.group(0).upper() for m in CVE_RE.finditer(text)]
+        found.extend(
+            f"CVE-{match.group(1)}-{match.group(2)}"
+            for match in CVE_MODULE_PATH_RE.finditer(text)
+        )
+        return list(dict.fromkeys(found))
 
     @staticmethod
     def _cpe_product_tokens(cpe_list: Iterable[str]) -> set[str]:

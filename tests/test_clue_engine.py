@@ -36,6 +36,47 @@ class ClueEngineTests(unittest.TestCase):
         self.assertTrue(any(c.kind == "version" and c.value == "2.4.49" for c in svc.clues))
         self.assertTrue(any(c.kind == "cve" and c.value == "CVE-2021-41773" for c in svc.clues))
 
+    def test_ingest_recognizes_dvwa_and_security_level(self) -> None:
+        target = HostTarget(ip="127.0.0.1")
+        svc = target.get_or_create_port(4280, "tcp")
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.family = ServiceFamily.WEB
+        svc.nse_scripts = {
+            "http-title": "Login :: Damn Vulnerable Web Application (DVWA) v1.10 *Develop...",
+            "http-headers": "Set-Cookie: PHPSESSID=redacted; path=/\nSet-Cookie: security=low",
+            "http-cookie-flags": "/:\n  PHPSESSID:\n    httponly flag not set",
+        }
+
+        self.engine.ingest_port_service(target, svc, source="nmap_sv")
+
+        app = next(clue for clue in svc.clues if clue.kind == "web_application")
+        setting = next(clue for clue in svc.clues if clue.kind == "web_app_setting")
+        self.assertEqual(app.value, "DVWA")
+        self.assertEqual(app.metadata["version"], "1.10")
+        self.assertEqual(setting.value, "security=low")
+        self.assertTrue(any(
+            clue.value == "session cookie missing HttpOnly"
+            for clue in svc.clues
+        ))
+
+    def test_dvwa_follow_up_runs_safe_cookie_and_header_checks(self) -> None:
+        svc = PortService(
+            port=4280,
+            protocol="tcp",
+            service_name="http",
+            product="Apache httpd",
+            family=ServiceFamily.WEB,
+            nse_scripts={
+                "http-title": "Login :: Damn Vulnerable Web Application (DVWA) v1.10",
+            },
+        )
+
+        scripts = self.engine.follow_up_scripts_for_port(svc)
+
+        self.assertIn("http-cookie-flags", scripts)
+        self.assertIn("http-security-headers", scripts)
+
     def test_follow_up_scripts_run_once_per_port(self) -> None:
         svc = PortService(port=445, protocol="tcp", service_name="microsoft-ds", product="Samba")
         svc.family = ServiceFamily.SMB

@@ -42,11 +42,19 @@ class RunSessionState:
     verdicts: list[VerificationVerdict] = field(default_factory=list)
     exploit_results: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    scan_profile: str = "standard"
+    scan_scope: str = "top 1000 TCP ports"
+    vulnerability_checks_enabled: bool = False
+    scan_events: list[str] = field(default_factory=list)
 
     # ── mutators ───────────────────────────────────────────────────────────
     def record_error(self, message: str) -> None:
         if message and message not in self.errors:
             self.errors.append(message)
+
+    def record_scan_event(self, message: str) -> None:
+        if message and len(self.scan_events) < 1000:
+            self.scan_events.append(str(message))
 
     def add_target(self, target: HostTarget) -> None:
         if target.ip and target.ip not in self.targets:
@@ -73,8 +81,6 @@ class RunSessionState:
                 "os_accuracy": target.os_accuracy,
                 "architecture": target.architecture,
                 "architecture_accuracy": target.architecture_accuracy,
-                "shodan_cves": list(target.shodan_cves),
-                "shodan_tags": list(target.shodan_tags),
                 "clues": [_jsonify(c.__dict__) for c in target.clues],
                 "ports": {
                     key: {
@@ -106,6 +112,12 @@ class RunSessionState:
             "started_at": self.started_at,
             "workspace": self.workspace,
             "dry_run": self.dry_run,
+            "scan_coverage": {
+                "profile": self.scan_profile,
+                "scope": self.scan_scope,
+                "targeted_vulnerability_checks_enabled": self.vulnerability_checks_enabled,
+                "events": list(self.scan_events),
+            },
             "targets": self._serialize_targets(),
             "candidates": [c.to_dict() for c in self.candidates],
             "verdicts": [v.to_dict() for v in self.verdicts],
@@ -165,6 +177,8 @@ def create_session_state(config: PipelineConfig) -> RunSessionState:
         started_at=now.isoformat(),
         workspace=config.workspace or "default",
         dry_run=config.dry_run,
+        scan_profile=config.scan_profile,
+        vulnerability_checks_enabled=config.vuln_checks,
     )
 
 

@@ -114,6 +114,12 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
     services = [(host, svc) for host in targets for svc in host.ports.values()]
     open_services = [(host, svc) for host, svc in services if svc.state == "open"]
     up_hosts = [host for host in targets if host.reachability == "up"]
+    app_fingerprints = [
+        (host.ip, svc.port, clue)
+        for host, svc in open_services
+        for clue in svc.clues
+        if clue.kind == "web_application"
+    ]
     status_counts: dict[str, int] = {}
     for verdict in session.verdicts:
         status = verdict.status.value if hasattr(verdict.status, "value") else str(verdict.status)
@@ -172,7 +178,15 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
     elif session.candidates:
         summary_text = f"{len(session.candidates)} candidate module(s) were identified; verification produced no verdicts."
     elif open_services:
-        summary_text = "Open services were discovered, but no candidate modules met the configured matching criteria."
+        if app_fingerprints:
+            app_names = ", ".join(dict.fromkeys(clue.value for _, _, clue in app_fingerprints))
+            summary_text = (
+                f"Detected web application(s): {app_names}. No matching Metasploit candidates "
+                "were identified, so no application-specific vulnerability checks ran. "
+                "This is not a clean bill of health."
+            )
+        else:
+            summary_text = "Open services were discovered, but no candidate modules met the configured matching criteria."
     elif targets:
         summary_text = "No open services were identified. Review host reachability and scan coverage below."
     else:
@@ -184,6 +198,39 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
             f"This run recorded {len(session.errors)} error(s). See Run notes for details.",
             styles["BodySmall"],
         ))
+
+    story.extend(_section("Scan scope and coverage", styles))
+    coverage_rows = [
+        [_paragraph("Setting", styles["CellWhite"]), _paragraph("Value", styles["CellWhite"])],
+        [_paragraph("Nmap profile", styles["Cell"]), _paragraph(session.scan_profile, styles["Cell"])],
+        [_paragraph("Port scope", styles["Cell"]), _paragraph(session.scan_scope, styles["Cell"])],
+        [
+            _paragraph("Targeted vulnerability checks", styles["Cell"]),
+            _paragraph("Enabled" if session.vulnerability_checks_enabled else "Not requested", styles["Cell"]),
+        ],
+    ]
+    story.append(_table(coverage_rows, [58 * mm, 224 * mm]))
+    relevant_events = [
+        event for event in session.scan_events
+        if any(token in event.lower() for token in (
+            "nmap pass", "deep-probing", "clue follow-up", "targeted vulnerability",
+            "timed out", "skipped", "could not run", "invalid or incomplete xml",
+            "metasploit verification",
+        ))
+    ]
+    if relevant_events:
+        event_rows = [[
+            _paragraph("Scan event", styles["CellWhite"]),
+        ]]
+        event_rows.extend([[_paragraph(event, styles["Cell"])] for event in relevant_events[:150]])
+        if len(relevant_events) > 150:
+            event_rows.append([_paragraph(
+                f"{len(relevant_events) - 150} additional scan events are available in the JSON report.",
+                styles["Cell"],
+            )])
+        story.append(_table(event_rows, [282 * mm]))
+    elif not session.scan_events:
+        story.append(Paragraph("No Nmap stage events were recorded.", styles["BodySmall"]))
 
     story.extend(_section("Host and service inventory", styles))
     host_rows: list[list[Any]] = [[_paragraph(x, styles["CellWhite"]) for x in
@@ -216,6 +263,28 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
         host_rows.append([_paragraph("No target data", styles["Cell"])] +
                          [_paragraph("—", styles["Cell"])] * 4)
     story.append(_table(host_rows, [37 * mm, 38 * mm, 45 * mm, 91 * mm, 48 * mm]))
+
+    if app_fingerprints:
+        story.extend(_section("Web application fingerprints", styles))
+        app_rows = [[_paragraph(x, styles["CellWhite"]) for x in
+                     ("Target", "Application", "Version", "Observed settings")]]
+        for ip, port, clue in app_fingerprints:
+            version = str(clue.metadata.get("version") or "Not identified")
+            settings = [
+                setting.value
+                for host, svc in open_services
+                if host.ip == ip and svc.port == port
+                for setting in svc.clues
+                if setting.kind == "web_app_setting"
+                and setting.metadata.get("application") == clue.value
+            ]
+            app_rows.append([
+                _paragraph(f"{ip}:{port}", styles["Cell"]),
+                _paragraph(clue.value, styles["Cell"]),
+                _paragraph(version, styles["Cell"]),
+                _paragraph(", ".join(dict.fromkeys(settings)) or "—", styles["Cell"]),
+            ])
+        story.append(_table(app_rows, [50 * mm, 55 * mm, 40 * mm, 95 * mm]))
 
     story.extend(_section("Exploit candidates", styles))
     if session.candidates:

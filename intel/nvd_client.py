@@ -37,6 +37,7 @@ class NvdClient:
         self.timeout = timeout
         self.session = session or requests.Session()
         self._last_request_at: float = 0.0
+        self.last_error = ""
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -80,6 +81,86 @@ class NvdClient:
             pass
 
     @staticmethod
+    def normalize_cpe_name(cpe: str) -> str:
+        """Convert a precise CPE 2.2 URI or CPE 2.3 name to NVD query form."""
+        value = str(cpe or "").strip()
+        components: list[str]
+        if value.startswith("cpe:2.3:"):
+            components = value.split(":")[2:]
+        elif value.startswith("cpe:/"):
+            components = value[5:].split(":")
+            components.extend(["*"] * (11 - len(components)))
+        else:
+            return ""
+        if len(components) != 11:
+            return ""
+        part, vendor, product, version = components[:4]
+        if part not in {"a", "o", "h"} or any(
+            item in {"", "*", "-"} for item in (vendor, product, version)
+        ):
+            return ""
+        return "cpe:2.3:" + ":".join(components)
+
+    def get_cves_for_cpe(self, cpe: str) -> dict[str, dict[str, Any]]:
+        """Find NVD CVEs whose vulnerable CPE criteria match a precise product CPE."""
+        cpe_name = self.normalize_cpe_name(cpe)
+        if not cpe_name:
+            return {}
+        cache_key = f"cpe:{cpe_name}"
+        cached = self._read_cache(cache_key)
+        if cached is not None and isinstance(cached.get("records"), dict):
+            return cached["records"]
+
+        records: dict[str, dict[str, Any]] = {}
+        self.last_error = ""
+        start_index = 0
+        page_size = 2000
+        total_results = 1
+        while start_index < total_results:
+            self._throttle()
+            try:
+                resp = self.session.get(
+                    NVD_CVE_API_URL,
+                    params={
+                        "cpeName": cpe_name,
+                        "resultsPerPage": page_size,
+                        "startIndex": start_index,
+                    },
+                    headers=self._headers(),
+                    timeout=self.timeout,
+                )
+                if resp.status_code != 200:
+                    self.last_error = f"NVD CVE API returned HTTP {resp.status_code} for CPE lookup"
+                    break
+                payload = resp.json()
+            except (requests.RequestException, ValueError):
+                self.last_error = "NVD CVE API request failed during CPE lookup"
+                break
+            if not isinstance(payload, dict):
+                self.last_error = "NVD CVE API returned an unexpected response during CPE lookup"
+                break
+            vulnerabilities = payload.get("vulnerabilities") or []
+            if not isinstance(vulnerabilities, list):
+                break
+            try:
+                total_results = int(payload.get("totalResults", len(vulnerabilities)))
+            except (TypeError, ValueError):
+                total_results = len(vulnerabilities)
+            for item in vulnerabilities:
+                if not isinstance(item, dict):
+                    continue
+                parsed = self._parse_cve_item(item)
+                cve_id = parsed.get("cve_id", "")
+                if cve_id and parsed.get("cpes"):
+                    records[cve_id] = parsed
+            if not vulnerabilities:
+                break
+            start_index += len(vulnerabilities)
+
+        self._write_cache(cache_key, {"records": records})
+        return records
+
+    @staticmethod
     def _parse_cve_item(item: dict[str, Any]) -> dict[str, Any]:
         cve_obj = item.get("cve") or {}
         cve_id = str(cve_obj.get("id") or "").upper()
@@ -98,9 +179,12 @@ class NvdClient:
         for config in cve_obj.get("configurations") or []:
             if not isinstance(config, dict):
                 continue
-            for node in config.get("nodes") or []:
+            pending_nodes = list(config.get("nodes") or [])
+            while pending_nodes:
+                node = pending_nodes.pop()
                 if not isinstance(node, dict):
                     continue
+                pending_nodes.extend(node.get("children") or [])
                 for match in node.get("cpeMatch") or []:
                     if not isinstance(match, dict) or not match.get("vulnerable", True):
                         continue
@@ -159,8 +243,12 @@ class NvdClient:
                 timeout=self.timeout,
             )
             if resp.status_code != 200:
+                self.last_error = f"NVD CVE API returned HTTP {resp.status_code} for {normalized}"
                 return None
             payload = resp.json()
+            if not isinstance(payload, dict):
+                self.last_error = f"NVD CVE API returned an unexpected response for {normalized}"
+                return None
             vulns = payload.get("vulnerabilities") or []
             if not vulns or not isinstance(vulns[0], dict):
                 return None
@@ -168,6 +256,7 @@ class NvdClient:
             self._write_cache(cache_key, parsed)
             return parsed
         except (requests.RequestException, ValueError):
+            self.last_error = f"NVD CVE API request failed for {normalized}"
             return None
 
     def get_cves_bulk(self, cve_ids: list[str]) -> dict[str, dict[str, Any]]:

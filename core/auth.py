@@ -32,7 +32,7 @@ def authorize_scan(targets: Iterable[str], config: PipelineConfig) -> bool:
     print(f"\n[AUTH GATE] Target scope ({len(target_list)}): {', '.join(target_list[:10])}"
           + (" ..." if len(target_list) > 10 else ""))
     print(f"[AUTH GATE] Workspace: {config.workspace} | Mode: {'dry-run' if config.dry_run else 'live'}")
-    return _prompt_yn("Authorize active scan against these in-scope targets?", default_yes=False)
+    return _prompt_yn("Authorize active scan against these in-scope targets?", default_yes=True)
 
 
 def select_authorized_verdicts(

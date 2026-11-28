@@ -34,7 +34,7 @@ echo "[+] Installing autosploit_v2 in editable mode..."
 if [ ! -f "$SCRIPT_DIR/.env" ] && [ -f "$SCRIPT_DIR/.env.example" ]; then
     echo "[+] Creating .env from .env.example..."
     cp "$SCRIPT_DIR/.env.example" "$SCRIPT_DIR/.env"
-    echo "[i] Populate SHODAN_API_KEY and NVD_API_KEY in $SCRIPT_DIR/.env before running live enrichment."
+    echo "[i] Populate NVD_API_KEY in $SCRIPT_DIR/.env before running live NVD enrichment (optional)."
 fi
 
 chmod +x "$SCRIPT_DIR/install.sh"

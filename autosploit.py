@@ -6,13 +6,14 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import traceback
 from pathlib import Path
 from typing import Any
 from rich.text import Text
 
-from core.auth import select_authorized_verdicts
+from core.auth import authorize_scan, select_authorized_verdicts
 from core.models import (
     CandidateModule,
     HostTarget,
@@ -28,6 +29,7 @@ from core.state import (
     resolve_output_dir,
 )
 from core.targets import TargetInputError, resolve_targets
+from intel.nvd_client import NvdClient
 from scanner.matcher import StrictCandidateMatcher
 from scanner.nmap_runner import IterativeNmapScanner
 from ui.progress import (
@@ -144,6 +146,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-p", "--ports", type=validate_port_spec, default=None,
         help="Ports to scan (e.g. 22,80,443 or 1-1024 or 22,80,8000-8100; default: top 1000).",
     )
+    targets.add_argument(
+        "--scan-profile", choices=("quick", "standard", "thorough"),
+        default="standard",
+        help=(
+            "Nmap depth: quick checks top 100 ports, standard checks top 1000, "
+            "thorough checks all TCP ports with longer timeouts."
+        ),
+    )
+    targets.add_argument(
+        "--vuln-checks", action="store_true",
+        help=(
+            "Run a small allowlist of service-specific Nmap vulnerability checks "
+            "when product clues match; these are active probes."
+        ),
+    )
     os_scan = targets.add_mutually_exclusive_group()
     os_scan.add_argument(
         "--os-detection", dest="os_detection", action="store_true", default=True,
@@ -152,6 +169,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     os_scan.add_argument(
         "--no-os-detection", dest="os_detection", action="store_false",
         help="Skip Nmap OS fingerprinting during deep probes.",
+    )
+    targets.add_argument(
+        "--udp-scan", action="store_true",
+        help="Also scan Nmap's top 50 UDP ports and identify responsive UDP services (slower).",
+    )
+    targets.add_argument(
+        "--aggressive-scan", action="store_true",
+        help="Use Nmap -A for service/version detection, default scripts, OS detection, and traceroute.",
     )
 
     msf = parser.add_argument_group("Metasploit configuration")
@@ -294,6 +319,60 @@ def _load_modules(modules_file: str, msf_path: str, ruby_exec: bool) -> list[str
             ],
         )
     return discover_msf_modules(msf_path=msf_path, ruby_exec=ruby_exec)
+
+
+def _build_msf_search_queries(targets: list[HostTarget]) -> list[str]:
+    """Build bounded native Metasploit search queries from discovered evidence."""
+    cve_queries: list[str] = []
+    platform_queries: list[str] = []
+    product_queries: list[str] = []
+    cve_re = re.compile(r"^CVE-\d{4}-\d{4,7}$", re.IGNORECASE)
+    seen_platforms: set[str] = set()
+    for target in targets:
+        platform = ""
+        os_text = target.os_name.lower()
+        if "windows" in os_text:
+            platform = "windows"
+        elif "linux" in os_text:
+            platform = "linux"
+        elif any(token in os_text for token in ("mac os", "macos", "darwin")):
+            platform = "osx"
+        elif "bsd" in os_text:
+            platform = "bsd"
+        elif any(token in os_text for token in ("solaris", "sunos")):
+            platform = "solaris"
+        elif "aix" in os_text:
+            platform = "aix"
+        if platform and platform not in seen_platforms:
+            seen_platforms.add(platform)
+            platform_queries.append(f"type:exploit platform:{platform}")
+
+        for service in target.ports.values():
+            if service.state != "open":
+                continue
+            observed_cves = list(service.nse_cves)
+            observed_cves.extend(
+                clue.value for clue in service.clues if clue.kind.lower() == "cve"
+            )
+            observed_cves.extend(
+                clue.value for clue in target.clues if clue.kind.lower() == "cve"
+            )
+            for cve in dict.fromkeys(str(value).upper() for value in observed_cves):
+                if cve_re.fullmatch(cve):
+                    cve_queries.append(f"cve:{cve.removeprefix('CVE-')} type:exploit")
+
+            identity = " ".join((service.product, service.service_name))
+            tokens = [
+                token.lower() for token in re.findall(r"[A-Za-z][A-Za-z0-9_.+-]*", identity)
+                if len(token) >= 3 and token.lower() not in {"server", "service", "unknown"}
+            ]
+            for token in dict.fromkeys(tokens[:2]):
+                terms = [f"name:{token}", "type:exploit"]
+                if platform:
+                    terms.append(f"platform:{platform}")
+                product_queries.append(" ".join(terms))
+
+    return list(dict.fromkeys(cve_queries + platform_queries + product_queries))[:50]
 
 
 # ── table printers ─────────────────────────────────────────────────────────
@@ -594,10 +673,41 @@ def run_pipeline(args: argparse.Namespace) -> int:
         include_nvd_in_report=bool(args.include_nvd),
         min_score=float(args.min_score),
         max_candidates_per_port=int(args.max_candidates_per_port),
+        scan_profile=args.scan_profile,
+        vuln_checks=bool(args.vuln_checks),
     )
+
+    if not authorize_scan([target.ip for target in targets], pipeline_cfg):
+        print_warning(
+            "Active reconnaissance was not authorized; no network scan was started.",
+            [
+                "Re-run interactively and approve the in-scope target list.",
+                "For an already authorized non-interactive run, pass -y.",
+            ],
+        )
+        return 2
 
     session: RunSessionState = create_session_state(pipeline_cfg)
     report_dir = resolve_output_dir(pipeline_cfg)
+    session.scan_scope = (
+        f"requested TCP ports {args.ports}"
+        if args.ports
+        else {
+            "quick": "top 100 TCP ports",
+            "standard": "top 1000 TCP ports",
+            "thorough": "all TCP ports",
+        }[args.scan_profile]
+    )
+    if args.udp_scan:
+        session.scan_scope += "; top 50 UDP ports"
+    if args.aggressive_scan:
+        session.scan_scope += "; aggressive Nmap service detection"
+    session.record_scan_event(
+        f"Scan profile={args.scan_profile}; scope={session.scan_scope}; "
+        f"UDP scan={'enabled' if args.udp_scan else 'disabled'}; "
+        f"aggressive scan={'enabled' if args.aggressive_scan else 'disabled'}; "
+        f"targeted vulnerability checks={'enabled' if args.vuln_checks else 'disabled'}."
+    )
 
     # ── Stage 1 & 2: discovery + deep probing ────────────────────────────
     scanner = IterativeNmapScanner()
@@ -607,12 +717,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
         prog.update(task, detail=f"{len(targets)} target(s) queued")
 
         def _on_progress(msg: str) -> None:
+            session.record_scan_event(msg)
             prog.update(task, detail=msg.strip())
-            if msg.startswith((
-                "[1/4] Discovery completed in",
-                "[2/4] Deep probing and follow-ups completed in",
-                "[Nmap pass]",
-            )):
+            if msg.startswith(("[Nmap pass]", "[!]", "[1/4] Discovery completed", "[2/4] Deep probing")):
                 console.print(f"[dim]{msg}[/dim]")
 
         targets_by_ip = scanner.run_pipeline(
@@ -620,9 +727,89 @@ def run_pipeline(args: argparse.Namespace) -> int:
             on_progress=_on_progress,
             ports=args.ports,
             os_detection=args.os_detection,
+            scan_profile=args.scan_profile,
+            vuln_checks=bool(args.vuln_checks),
+            udp_scan=bool(args.udp_scan),
+            aggressive_scan=bool(args.aggressive_scan),
         )
 
     responsive_hosts = list(targets_by_ip.values())
+    observed_cves = scanner.clue_engine.collect_all_cves(responsive_hosts)
+    try:
+        nvd_ttl_hours = max(0, int(cfg.get("nvd_cache_ttl_hours", 24)))
+    except (TypeError, ValueError):
+        nvd_ttl_hours = 24
+    nvd = NvdClient(cache_ttl_hours=nvd_ttl_hours)
+    if observed_cves:
+        console.print(
+            f"[dim]Looking up {len(observed_cves)} observed CVE(s) in NVD 2.0…[/dim]"
+        )
+        try:
+            session.nvd_by_cve = nvd.get_cves_bulk(observed_cves)
+            session.record_scan_event(
+                f"NVD 2.0 enriched {len(session.nvd_by_cve)}/{len(observed_cves)} observed CVE(s)."
+            )
+            console.print(
+                f"[dim]NVD 2.0 returned {len(session.nvd_by_cve)}/{len(observed_cves)} CVE record(s).[/dim]"
+            )
+        except Exception as exc:
+            session.record_error(f"NVD CVE lookup failed: {exc}")
+            console.print(f"[warn]NVD CVE lookup failed: {exc}[/warn]")
+    else:
+        session.record_scan_event(
+            "NVD CVE-ID lookup skipped because the scan had not yet observed CVEs; "
+            "precise CPE lookups will still run when service versions are available."
+        )
+
+    from core.models import Clue
+
+    cpe_services = [
+        (host, service, cpe)
+        for host in responsive_hosts
+        for service in host.ports.values()
+        for cpe in service.cpe
+        if service.state == "open"
+        and NvdClient.normalize_cpe_name(cpe)
+    ]
+    cpe_lookup_names = list(dict.fromkeys(
+        NvdClient.normalize_cpe_name(cpe) for _host, _service, cpe in cpe_services
+    ))
+    cpe_cve_count = 0
+    if cpe_lookup_names:
+        console.print(
+            f"[dim]Checking {len(cpe_lookup_names)} precise product/version CPE(s) in NVD…[/dim]"
+        )
+        cpe_results: dict[str, dict[str, dict[str, Any]]] = {}
+        for cpe_name in cpe_lookup_names:
+            try:
+                cpe_results[cpe_name] = nvd.get_cves_for_cpe(cpe_name)
+                session.nvd_by_cve.update(cpe_results[cpe_name])
+            except Exception as exc:
+                session.record_error(f"NVD CPE lookup failed for {cpe_name}: {exc}")
+            if nvd.last_error:
+                session.record_error(f"NVD CPE lookup failed for {cpe_name}: {nvd.last_error}")
+                console.print(f"[warn]NVD lookup {cpe_name}: {nvd.last_error}[/warn]")
+        for _host, service, raw_cpe in cpe_services:
+            normalized_cpe = NvdClient.normalize_cpe_name(raw_cpe)
+            for cve_id in cpe_results.get(normalized_cpe, {}):
+                clue_count_before = len(service.clues)
+                service.add_clue(Clue(
+                    source="nvd_cpe",
+                    kind="cve",
+                    value=cve_id,
+                    confidence=0.8,
+                    metadata={"cpe": normalized_cpe},
+                ))
+                if len(service.clues) > clue_count_before:
+                    cpe_cve_count += 1
+        session.record_scan_event(
+            f"NVD CPE lookup checked {len(cpe_lookup_names)} precise CPE(s); "
+            f"attached {cpe_cve_count} CVE clue(s)."
+        )
+        console.print(
+            f"[dim]NVD CPE lookup attached {cpe_cve_count} CVE clue(s).[/dim]"
+        )
+
     hosts_with_open_ports = sum(
         any(svc.state == "open" for svc in host.ports.values())
         for host in responsive_hosts
@@ -632,8 +819,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     if args.msf_auxiliary_checks:
         if args.dry_run:
+            session.record_scan_event("Metasploit auxiliary checks skipped because dry-run mode was selected.")
             console.print("[dim]Skipping Metasploit auxiliary checks in dry-run mode.[/dim]")
         elif not _has_auxiliary_targets(responsive_hosts):
+            session.record_scan_event("Metasploit auxiliary checks skipped: no eligible SMB, RDP, or SMTP services were identified.")
             console.print("[dim]No eligible SMB, RDP, or SMTP services for auxiliary checks.[/dim]")
         else:
             auxiliary_msf = MetasploitRunner(
@@ -649,6 +838,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             ready, detail = auxiliary_msf.preflight_check()
             if not ready:
                 session.record_error(f"Auxiliary Metasploit preflight failed: {detail}")
+                session.record_scan_event(f"Metasploit auxiliary checks skipped: {detail}")
                 print_warning(
                     f"Skipping opt-in Metasploit auxiliary checks: {detail}",
                     ["Install Metasploit or pass --msf-path /path/to/msfconsole."],
@@ -711,6 +901,43 @@ def run_pipeline(args: argparse.Namespace) -> int:
         _print_report_paths(report_path, partial=True)
         return 4
 
+    search_queries = _build_msf_search_queries(responsive_hosts)
+    searched_check_support: dict[str, str] = {}
+    if search_queries:
+        search_runner = MetasploitRunner(
+            msf_path=msf_path,
+            ruby_exec=ruby_exec,
+            workspace=workspace,
+            lhost=lhost,
+            lport=lport,
+            msf_options=msf_options,
+            msf_module_options=msf_module_options,
+            use_sudo=use_sudo,
+        )
+        searched_modules, searched_check_support, _search_output, search_code = (
+            search_runner.search_exploit_modules(search_queries)
+        )
+        for query in search_queries:
+            session.record_scan_event(f"Metasploit search query: {query}")
+        for module_name in searched_modules:
+            support = searched_check_support.get(module_name, "unknown")
+            session.record_scan_event(
+                f"Metasploit search result: {module_name}; check support={support}."
+            )
+        modules = sorted(set(modules).union(searched_modules))
+        session.record_scan_event(
+            f"Metasploit search ran {len(search_queries)} CVE/product query(s); "
+            f"mapped {len(searched_modules)} exploit module(s)."
+        )
+        console.print(
+            f"[dim]Metasploit search mapped {len(searched_modules)} exploit module(s) "
+            f"from {len(search_queries)} CVE/product query(s).[/dim]"
+        )
+        if search_code != 0 and not searched_modules:
+            session.record_error(
+                "Metasploit search was unavailable or failed; continuing with locally discovered modules."
+            )
+
     try:
         module_metadata = discover_msf_module_metadata(modules, msf_path=msf_path)
     except Exception as exc:
@@ -721,6 +948,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
             style="bold yellow",
         )
         module_metadata = {}
+
+    for module_name, check_support in searched_check_support.items():
+        module_metadata.setdefault(module_name, {})["check_support"] = check_support
 
     console.print(
         f"[dim]Loaded local metadata for {len(module_metadata)}/{len(modules)} Metasploit modules "
@@ -747,7 +977,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
             )
             try:
                 matched = matcher.match_port(
-                    host, svc, modules, module_metadata=module_metadata
+                    host,
+                    svc,
+                    modules,
+                    nvd_by_cve=session.nvd_by_cve,
+                    module_metadata=module_metadata,
                 )
             except Exception as exc:
                 session.record_error(
@@ -767,15 +1001,43 @@ def run_pipeline(args: argparse.Namespace) -> int:
         session.add_candidate(cand)
 
     if open_port_count > 0 and not candidates:
-        print_warning(
-            f"No exploit candidates met --min-score ({pipeline_cfg.min_score}) for the discovered services.",
-            [
-                "sudo ./start.sh -t 41.70.89.13 --min-score 20",
-                "sudo ./start.sh -t 41.70.89.13 --dry-run",
-            ],
-        )
+        detected_apps = [
+            (host, svc, clue)
+            for host in responsive_hosts
+            for svc in host.ports.values()
+            if svc.state == "open"
+            for clue in svc.clues
+            if clue.kind == "web_application"
+        ]
+        if detected_apps:
+            names = ", ".join(dict.fromkeys(clue.value for _, _, clue in detected_apps))
+            print_warning(
+                f"Detected {names}, but no Metasploit candidate matched. "
+                "No application-specific vulnerability checks ran; this is not a clean bill of health."
+            )
+        else:
+            print_warning(
+                f"No exploit candidates met --min-score ({pipeline_cfg.min_score}) for the discovered services.",
+                [
+                    "sudo ./start.sh -t 41.70.89.13 --min-score 20",
+                    "sudo ./start.sh -t 41.70.89.13 --dry-run",
+                ],
+            )
 
     _print_candidates(candidates)
+
+    if not candidates:
+        session.record_scan_event(
+            "Metasploit verification skipped because no candidate modules were produced."
+        )
+        console.print(
+            "[dim]Skipping Metasploit verification because no candidates were produced.[/dim]"
+        )
+        report_path = session.save_report(
+            report_dir, include_nvd=pipeline_cfg.include_nvd_in_report
+        )
+        _print_report_paths(report_path)
+        return 0
 
     # ── Stage 4: verification + authorization + execution ────────────────
     stage4_progress_state: dict[str, Any] = {"progress": None}
@@ -861,6 +1123,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                         candidate=cand,
                         target=target,
                         service=service,
+                        nvd_by_cve=session.nvd_by_cve,
                         dry_run=args.dry_run,
                     )
                 except Exception as exc:
@@ -887,6 +1150,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
             prog.advance(task)
             verdicts.append(verdict)
             session.add_verdict(verdict)
+            session.record_scan_event(
+                f"Metasploit verification {cand.target_ip}:{cand.port}/{cand.protocol} "
+                f"{cand.module}: {status_val}; method={verdict.method}; {verdict.summary}"
+            )
 
     _print_verdicts(verdicts)
 
@@ -901,7 +1168,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
     for verdict in authorized:
         try:
             exec_result = msf.execute_authorized_exploit(
-                verdict=verdict, dry_run=args.dry_run
+                verdict=verdict,
+                dry_run=args.dry_run,
+                target=host_by_ip.get(verdict.candidate.target_ip),
             )
         except Exception as exc:
             exec_result = {

@@ -89,8 +89,6 @@ class HostTarget:
     os_accuracy: int = 0
     architecture: str = ""
     architecture_accuracy: int = 0
-    shodan_cves: list[str] = field(default_factory=list)
-    shodan_tags: list[str] = field(default_factory=list)
     ports: dict[str, PortService] = field(default_factory=dict)
     clues: list[Clue] = field(default_factory=list)
 
@@ -206,3 +204,5 @@ class PipelineConfig:
     include_nvd_in_report: bool = False
     min_score: float = 20.0
     max_candidates_per_port: int = 5
+    scan_profile: str = "standard"
+    vuln_checks: bool = False

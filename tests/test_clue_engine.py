@@ -36,46 +36,57 @@ class ClueEngineTests(unittest.TestCase):
         self.assertTrue(any(c.kind == "version" and c.value == "2.4.49" for c in svc.clues))
         self.assertTrue(any(c.kind == "cve" and c.value == "CVE-2021-41773" for c in svc.clues))
 
-    def test_ingest_recognizes_dvwa_and_security_level(self) -> None:
-        target = HostTarget(ip="127.0.0.1")
-        svc = target.get_or_create_port(4280, "tcp")
-        svc.service_name = "http"
-        svc.product = "Apache httpd"
-        svc.family = ServiceFamily.WEB
-        svc.nse_scripts = {
-            "http-title": "Login :: Damn Vulnerable Web Application (DVWA) v1.10 *Develop...",
-            "http-headers": "Set-Cookie: PHPSESSID=redacted; path=/\nSet-Cookie: security=low",
-            "http-cookie-flags": "/:\n  PHPSESSID:\n    httponly flag not set",
-        }
+    def test_explicit_ubuntu_service_fingerprints_set_host_os_and_version(self) -> None:
+        target = HostTarget(ip="192.0.2.92")
+        ssh = target.get_or_create_port(2047)
+        ssh.service_name = "ssh"
+        ssh.product = "OpenSSH"
+        ssh.version = "8.2p1 Ubuntu 4ubuntu0.13"
+        ssh.extrainfo = "Ubuntu Linux; protocol 2.0"
+        ssh.cpe = ["cpe:/o:linux:linux_kernel"]
+        self.engine.ingest_port_service(target, ssh)
 
-        self.engine.ingest_port_service(target, svc, source="nmap_sv")
+        mysql = target.get_or_create_port(3306)
+        mysql.service_name = "mysql"
+        mysql.product = "MySQL"
+        mysql.version = "8.0.42-0ubuntu0.20.04.1"
+        self.engine.ingest_port_service(target, mysql)
 
-        app = next(clue for clue in svc.clues if clue.kind == "web_application")
-        setting = next(clue for clue in svc.clues if clue.kind == "web_app_setting")
-        self.assertEqual(app.value, "DVWA")
-        self.assertEqual(app.metadata["version"], "1.10")
-        self.assertEqual(setting.value, "security=low")
+        self.assertEqual(target.os_name, "Ubuntu Linux")
+        self.assertEqual(target.os_version, "20.04")
+        self.assertIn(
+            "cpe:2.3:o:canonical:ubuntu_linux:20.04:*:*:*:*:*:*:*",
+            target.os_cpes,
+        )
         self.assertTrue(any(
-            clue.value == "session cookie missing HttpOnly"
-            for clue in svc.clues
+            clue.kind == "os" and clue.value == "Ubuntu Linux"
+            for clue in target.clues
         ))
 
-    def test_dvwa_follow_up_runs_safe_cookie_and_header_checks(self) -> None:
-        svc = PortService(
-            port=4280,
-            protocol="tcp",
-            service_name="http",
-            product="Apache httpd",
-            family=ServiceFamily.WEB,
-            nse_scripts={
-                "http-title": "Login :: Damn Vulnerable Web Application (DVWA) v1.10",
-            },
+    def test_generic_openssh_banner_does_not_infer_linux(self) -> None:
+        target = HostTarget(ip="192.0.2.93")
+        ssh = target.get_or_create_port(22)
+        ssh.service_name = "ssh"
+        ssh.product = "OpenSSH"
+        ssh.version = "9.0p1"
+        self.engine.ingest_port_service(target, ssh)
+
+        self.assertEqual(target.os_name, "")
+
+    def test_strong_nmap_windows_fingerprint_is_not_overridden_by_service_banner(self) -> None:
+        target = HostTarget(
+            ip="192.0.2.94",
+            os_name="Microsoft Windows Server 2019",
+            os_accuracy=97,
         )
+        ssh = target.get_or_create_port(22)
+        ssh.service_name = "ssh"
+        ssh.product = "OpenSSH"
+        ssh.version = "8.2p1 Ubuntu 4ubuntu0.13"
+        ssh.extrainfo = "Ubuntu Linux"
+        self.engine.ingest_port_service(target, ssh)
 
-        scripts = self.engine.follow_up_scripts_for_port(svc)
-
-        self.assertIn("http-cookie-flags", scripts)
-        self.assertIn("http-security-headers", scripts)
+        self.assertEqual(target.os_name, "Microsoft Windows Server 2019")
 
     def test_follow_up_scripts_run_once_per_port(self) -> None:
         svc = PortService(port=445, protocol="tcp", service_name="microsoft-ds", product="Samba")

@@ -28,11 +28,31 @@ def authorize_scan(targets: Iterable[str], config: PipelineConfig) -> bool:
     if not target_list:
         return False
     if config.non_interactive:
+        config.scan_authorized = True
         return True
     print(f"\n[AUTH GATE] Target scope ({len(target_list)}): {', '.join(target_list[:10])}"
           + (" ..." if len(target_list) > 10 else ""))
     print(f"[AUTH GATE] Workspace: {config.workspace} | Mode: {'dry-run' if config.dry_run else 'live'}")
-    return _prompt_yn("Authorize active scan against these in-scope targets?", default_yes=True)
+    approved = _prompt_yn("Authorize active scan against these in-scope targets?", default_yes=True)
+    config.scan_authorized = approved
+    return approved
+
+
+def authorize_verification(targets: Iterable[str], config: PipelineConfig) -> bool:
+    """Require separate opt-in before live Metasploit verification actions."""
+    target_list = [t.strip() for t in targets if t and t.strip()]
+    if not target_list:
+        return False
+    if config.dry_run:
+        config.verification_authorized = False
+        return False
+    if config.non_interactive:
+        config.verification_authorized = True
+        return True
+    print(f"\n[AUTH GATE] Live verification will send probes to {len(target_list)} target(s).")
+    approved = _prompt_yn("Authorize live verification against these targets?", default_yes=False)
+    config.verification_authorized = approved
+    return approved
 
 
 def select_authorized_verdicts(
@@ -66,6 +86,7 @@ def select_authorized_verdicts(
         f"Authorize exploitation of these {len(actionable)} candidate(s)?",
         default_yes=False,
     )
+    config.exploit_authorized = approved
     for item in actionable:
         item.authorized_for_exploit = approved
     return actionable if approved else []

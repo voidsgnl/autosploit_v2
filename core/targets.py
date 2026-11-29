@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
@@ -24,6 +25,46 @@ class TargetInputError(ValueError):
 
     def __str__(self) -> str:
         return self.warning
+
+
+def validate_origin_url(origin_url: str, authorized_targets: Iterable[str]) -> str:
+    """Validate an explicit origin URL and require it to resolve within the target scope."""
+    raw = str(origin_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise TargetInputError(
+            warning=f"Invalid --origin-url '{raw}'.",
+            examples=["--origin-url https://192.0.2.10:8443/"],
+        ) from exc
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise TargetInputError(
+            warning="--origin-url must be an absolute http:// or https:// URL.",
+            examples=["--origin-url https://192.0.2.10:8443/"],
+        )
+    if parsed.username or parsed.password or parsed.fragment:
+        raise TargetInputError(
+            warning="--origin-url must not contain credentials or a URL fragment.",
+            examples=["--origin-url https://192.0.2.10:8443/"],
+        )
+
+    allowed = {str(item).strip().lower() for item in authorized_targets if str(item).strip()}
+    host = parsed.hostname.lower()
+    if host not in allowed:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            raise TargetInputError(
+                warning=f"--origin-url host '{host}' is outside the authorized target scope.",
+                examples=["Use an origin URL whose host matches an explicitly authorized target."],
+            ) from None
+        raise TargetInputError(
+            warning=f"--origin-url host '{host}' is outside the authorized target scope.",
+            examples=["Use an origin URL whose host matches an explicitly authorized target."],
+        )
+    return parsed.geturl()
 
 
 def _looks_like_target_token(value: str) -> bool:

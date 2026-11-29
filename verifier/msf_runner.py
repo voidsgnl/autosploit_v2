@@ -171,7 +171,14 @@ def _parse_option_table(raw_text: str) -> dict[str, tuple[str, bool, str]] | Non
     row_re = re.compile(r"^\s*(\S+)\s+(.*?)\s{2,}(yes|no)\s{2,}(.*)$", re.IGNORECASE)
     for line in (raw_text or "").splitlines():
         lowered = line.lower()
+        if in_table and options and any(
+            heading in lowered
+            for heading in ("payload options", "exploit target", "target options")
+        ):
+            break
         if "name" in lowered and "current setting" in lowered and "required" in lowered:
+            if options:
+                break
             in_table = True
             continue
         if not in_table:
@@ -182,15 +189,15 @@ def _parse_option_table(raw_text: str) -> dict[str, tuple[str, bool, str]] | Non
             continue
         match = row_re.match(line)
         if not match:
-            # Metasploit prints exploit, payload, and target option tables
-            # under separate headings; resume when the next table header appears.
-            in_table = False
+            # Metasploit wraps long descriptions onto indented continuation
+            # lines. Ignore those lines; a following option table has its own
+            # "Name / Current Setting / Required" header and will be parsed too.
             continue
         name, current, is_required, description = match.groups()
         options[name.upper()] = (
             current.strip(), is_required.lower() == "yes", description.strip(),
         )
-    return options if in_table else None
+    return options or None
 
 
 def _parse_required_options(raw_text: str) -> set[str] | None:
@@ -262,7 +269,10 @@ def detect_lhost(target: str) -> str:
     except OSError:
         return ""
     for family, socktype, proto, _canonname, sockaddr in addresses:
-        probe = socket.socket(family, socktype, proto)
+        try:
+            probe = socket.socket(family, socktype, proto)
+        except OSError:
+            return ""
         try:
             port = 9
             destination = (sockaddr[0], port, *sockaddr[2:]) if family == socket.AF_INET6 else (sockaddr[0], port)
@@ -401,6 +411,30 @@ class MetasploitRunner:
             cmd.append("ruby")
         cmd.extend([self.msf_path, "-q", "-r", rc_path])
         return cmd
+
+    def _configured_options_for_candidate(
+        self, candidate: CandidateModule,
+    ) -> dict[str, str]:
+        """Merge option defaults and expand target-specific config placeholders."""
+        merged = {
+            **self.msf_options,
+            **self.msf_module_options.get("*", {}),
+            **self.msf_module_options.get(candidate.module, {}),
+            **(candidate.module_options or {}),
+        }
+        substitutions = {
+            "{{TARGET_IP}}": candidate.target_ip,
+            "{{TARGET_PORT}}": str(candidate.port),
+            "{{LHOST}}": self.lhost or detect_lhost(candidate.target_ip),
+            "{{LPORT}}": str(self.lport),
+        }
+        expanded: dict[str, str] = {}
+        for name, raw_value in merged.items():
+            value = raw_value
+            for token, replacement in substitutions.items():
+                value = value.replace(token, replacement)
+            expanded[name] = value
+        return expanded
 
     def _execute_rc(
         self,
@@ -564,11 +598,7 @@ class MetasploitRunner:
             fallback_verdict.method = "msf_search_unsupported_fallback"
             return fallback_verdict
 
-        configured_options = {
-            **self.msf_options,
-            **self.msf_module_options.get(candidate.module, {}),
-            **(candidate.module_options or {}),
-        }
+        configured_options = self._configured_options_for_candidate(candidate)
         effective_lhost = configured_options.get("LHOST") or self.lhost or detect_lhost(candidate.target_ip)
         if effective_lhost:
             configured_options.setdefault("LHOST", effective_lhost)
@@ -819,8 +849,7 @@ class MetasploitRunner:
 
         candidate_key = (cand.module, cand.target_ip, cand.port, cand.protocol)
         configured_options = {
-            **self.msf_options,
-            **self.msf_module_options.get(cand.module, {}),
+            **self._configured_options_for_candidate(cand),
             **self._resolved_module_options.get(candidate_key, {}),
             **(cand.module_options or {}),
         }

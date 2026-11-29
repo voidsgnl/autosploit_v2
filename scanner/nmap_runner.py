@@ -8,8 +8,9 @@ import time
 from typing import Callable, Iterable
 from xml.etree import ElementTree
 
-from core.models import HostTarget, PortService, ServiceFamily
+from core.models import Clue, HostTarget, PortService, ServiceFamily
 from scanner.clue_engine import ClueEngine
+from scanner.assessors.web import sample_http_behavior
 
 
 # Narrowing pass scripts. http-enum / ssl-enum-ciphers / ftp-syst are moved
@@ -72,34 +73,6 @@ def _deep_probe_priority(svc: PortService) -> tuple[int, int, int, int, int]:
         -_DEEP_PROBE_FAMILY_PRIORITY.get(svc.family, 0),
         svc.port,
     )
-
-
-def _targeted_vuln_scripts(svc: PortService) -> tuple[str, ...]:
-    """Return narrow NSE vulnerability checks backed by a matching service clue."""
-    identity = " ".join((
-        svc.service_name, svc.product, svc.version, svc.extrainfo,
-        *[str(clue.value) for clue in svc.clues if clue.kind in ("product", "web_application")],
-    )).lower()
-    if svc.family == ServiceFamily.SMB and svc.port in (139, 445):
-        scripts = ["smb-vuln-ms17-010"]
-        if "samba" in identity:
-            scripts.append("smb-vuln-cve-2017-7494")
-        return tuple(scripts)
-    if svc.family == ServiceFamily.WEB:
-        scripts: list[str] = []
-        if "struts" in identity:
-            scripts.append("http-vuln-cve2017-5638")
-        if "drupal" in identity:
-            scripts.append("http-vuln-cve2014-3704")
-        return tuple(scripts)
-    if svc.family == ServiceFamily.MAIL and any(token in identity for token in ("smtp", "exim", "postfix")):
-        scripts = []
-        if "exim" in identity:
-            scripts.extend(("smtp-vuln-cve2010-4344", "smtp-vuln-cve2011-1764"))
-        if "postfix" in identity:
-            scripts.append("smtp-vuln-cve2011-1720")
-        return tuple(scripts)
-    return ()
 
 
 def find_nmap_binary(custom_path: str = "") -> str:
@@ -182,6 +155,10 @@ def parse_nmap_xml(
                     if arch and arch_acc > best_arch_acc:
                         best_arch_acc = arch_acc
                         best_arch = arch
+                    for cpe_el in osclass.findall("cpe"):
+                        cpe = (cpe_el.text or "").strip()
+                        if cpe and cpe not in target.os_cpes:
+                            target.os_cpes.append(cpe)
 
             if best_name and best_acc >= target.os_accuracy:
                 target.os_name = best_name
@@ -191,6 +168,16 @@ def parse_nmap_xml(
             if best_arch and best_arch_acc > target.architecture_accuracy:
                 target.architecture = best_arch
                 target.architecture_accuracy = best_arch_acc
+            for cpe in target.os_cpes:
+                if cpe.startswith("cpe:2.3:"):
+                    parts = cpe.split(":")[2:]
+                elif cpe.startswith("cpe:/"):
+                    parts = cpe[5:].split(":")
+                else:
+                    parts = []
+                if len(parts) >= 4 and parts[0] == "o" and parts[3] not in {"", "*", "-"}:
+                    target.os_version = parts[3]
+                    break
 
         ports_el = host_el.find("ports")
         if ports_el is None:
@@ -238,6 +225,87 @@ def parse_nmap_xml(
     return targets
 
 
+def targets_from_report(report: dict[str, object]) -> dict[str, HostTarget]:
+    """Restore discovered hosts/services from a prior AutoSploit JSON report."""
+    raw_targets = report.get("targets", {})
+    if not isinstance(raw_targets, dict):
+        raise ValueError("resume report has no valid targets object")
+    restored: dict[str, HostTarget] = {}
+    for ip, raw_host in raw_targets.items():
+        if not isinstance(raw_host, dict):
+            continue
+        host = HostTarget(
+            ip=str(raw_host.get("ip") or ip),
+            reachability=str(raw_host.get("reachability") or "unknown"),
+            hostname=str(raw_host.get("hostname") or ""),
+            os_name=str(raw_host.get("os_name") or ""),
+            os_accuracy=int(raw_host.get("os_accuracy") or 0),
+            architecture=str(raw_host.get("architecture") or ""),
+            architecture_accuracy=int(raw_host.get("architecture_accuracy") or 0),
+            os_version=str(raw_host.get("os_version") or ""),
+            os_cpes=[str(cpe) for cpe in raw_host.get("os_cpes", []) if str(cpe)],
+        )
+        for item in raw_host.get("clues", []):
+            if isinstance(item, dict):
+                host.clues.append(Clue(**{k: v for k, v in item.items() if k in Clue.__dataclass_fields__}))
+        raw_ports = raw_host.get("ports", {})
+        if isinstance(raw_ports, dict):
+            for raw_service in raw_ports.values():
+                if not isinstance(raw_service, dict):
+                    continue
+                service = PortService(
+                    port=int(raw_service.get("port") or 0),
+                    protocol=str(raw_service.get("protocol") or "tcp"),
+                    state=str(raw_service.get("state") or "unknown"),
+                    service_name=str(raw_service.get("service_name") or ""),
+                    product=str(raw_service.get("product") or ""),
+                    version=str(raw_service.get("version") or ""),
+                    extrainfo=str(raw_service.get("extrainfo") or ""),
+                    cpe=list(raw_service.get("cpe") or []),
+                    nse_scripts=dict(raw_service.get("nse_scripts") or {}),
+                    nse_cves=list(raw_service.get("nse_cves") or []),
+                    follow_up_ran=False,
+                )
+                family = raw_service.get("family")
+                try:
+                    service.family = ServiceFamily(str(family))
+                except ValueError:
+                    service.family = ServiceFamily.OTHER
+                for item in raw_service.get("clues", []):
+                    if isinstance(item, dict):
+                        service.clues.append(Clue(**{k: v for k, v in item.items() if k in Clue.__dataclass_fields__}))
+                if isinstance(raw_service.get("assessments"), list):
+                    service.assessments = [
+                        item for item in raw_service["assessments"]
+                        if isinstance(item, dict)
+                    ]
+                if service.port:
+                    host.ports[host.port_key(service.port, service.protocol)] = service
+        restored[host.ip] = host
+    if not restored:
+        raise ValueError("resume report contains no restorable targets")
+    return restored
+
+
+def _record_vuln_check_coverage(
+    service: PortService,
+    target_ip: str,
+    status: str,
+    reason: str,
+) -> None:
+    service.assessments.append({
+        "findings": [],
+        "coverage": [{
+            "check": "targeted_nse_vulnerability_check",
+            "status": status,
+            "source": "nmap",
+            "target": target_ip,
+            "service": f"{service.port}/{service.protocol}",
+            "reason": reason,
+        }],
+    })
+
+
 class IterativeNmapScanner:
     """Executes discovery, grouped service narrowing, and clue-driven follow-ups."""
 
@@ -254,6 +322,7 @@ class IterativeNmapScanner:
         self.clue_engine = clue_engine or ClueEngine()
         self.timeout = timeout
         self._runner = runner or self._default_run
+        self._deadline: float | None = None
 
     @staticmethod
     def _default_run(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
@@ -278,10 +347,19 @@ class IterativeNmapScanner:
         """Run one Nmap pass; report timeouts without aborting the overall pipeline."""
         if not target_ips:
             return ""
+        if self._deadline is not None:
+            remaining = self._deadline - time.perf_counter()
+            if remaining <= 0:
+                if on_progress:
+                    on_progress(f"[!] {stage} skipped_budget: assessment time budget exhausted.")
+                return ""
+            timeout = max(1, min(self.timeout, int(remaining)))
+        else:
+            timeout = self.timeout
         cmd = [self.nmap_path, *extra_args, "-oX", "-", *target_ips]
         started = time.perf_counter()
         try:
-            proc = self._runner(cmd, self.timeout)
+            proc = self._runner(cmd, timeout)
         except subprocess.TimeoutExpired:
             if on_progress:
                 on_progress(
@@ -332,15 +410,25 @@ class IterativeNmapScanner:
         vuln_checks: bool = False,
         udp_scan: bool = False,
         aggressive_scan: bool = False,
+        time_budget_seconds: int | None = None,
+        resume_targets: dict[str, HostTarget] | None = None,
+        http_sampling: bool = False,
+        origin_url: str = "",
     ) -> dict[str, HostTarget]:
         """Run Stage 1 discovery/grouping and Stage 2 scoped narrowing + follow-ups."""
         ips = [ip.strip() for ip in target_ips if ip and ip.strip()]
+        if resume_targets:
+            ips = list(resume_targets)
         if not ips:
             return {}
 
         profile_name = scan_profile if scan_profile in SCAN_PROFILES else "standard"
         profile = SCAN_PROFILES[profile_name]
         self.timeout = int(profile["process_timeout"])
+        self._deadline = (
+            time.perf_counter() + max(1, time_budget_seconds)
+            if time_budget_seconds is not None else None
+        )
 
         def emit(msg: str) -> None:
             if on_progress:
@@ -348,43 +436,50 @@ class IterativeNmapScanner:
 
         # ── Stage 1: discovery ────────────────────────────────────────────
         discovery_started = time.perf_counter()
-        emit(
-            f"[1/4] Discovering live hosts & open ports across {len(ips)} target(s) "
-            f"(profile={profile_name}, host timeout={profile['host_timeout']}, "
-            f"pass timeout={self.timeout}s)..."
-        )
-        discovery_args = [str(profile["timing"]), "--host-timeout", str(profile["host_timeout"]), "--open"]
-        if ports:
-            discovery_args.extend(["-p", ports])
-        elif profile_name == "thorough":
-            discovery_args.append("-p-")
-        elif profile_name == "quick":
-            discovery_args.extend(["--top-ports", "100"])
+        if resume_targets:
+            targets = resume_targets
+            ips = list(targets)
+            emit(f"[1/4] Resuming from saved discovery for {len(ips)} target(s); initial port sweep skipped.")
         else:
-            discovery_args.extend(["--top-ports", "1000"])
-
-        disc_xml = self._run_xml(
-            ips, discovery_args,
-            on_progress=on_progress, stage="Host discovery",
-        )
-        try:
-            discovery_root = ElementTree.fromstring(disc_xml) if disc_xml.strip() else None
-        except ElementTree.ParseError:
-            targets = self._parse_pass(
-                disc_xml, on_progress=on_progress, stage="Host discovery",
+            targets = {}
+        if not resume_targets:
+            emit(
+                f"[1/4] Discovering live hosts & open ports across {len(ips)} target(s) "
+                f"(profile={profile_name}, host timeout={profile['host_timeout']}, "
+                f"pass timeout={self.timeout}s)..."
             )
-        else:
-            if discovery_root is None or discovery_root.tag != "nmaprun":
-                targets = {}
+            discovery_args = [str(profile["timing"]), "--host-timeout", str(profile["host_timeout"]), "--open"]
+            if ports:
+                discovery_args.extend(["-p", ports])
+            elif profile_name == "thorough":
+                discovery_args.append("-p-")
+            elif profile_name == "quick":
+                discovery_args.extend(["--top-ports", "100"])
             else:
-                targets = {ip: HostTarget(ip=ip) for ip in ips}
+                discovery_args.extend(["--top-ports", "1000"])
+
+            disc_xml = self._run_xml(
+                ips, discovery_args,
+                on_progress=on_progress, stage="Host discovery",
+            )
+            try:
+                discovery_root = ElementTree.fromstring(disc_xml) if disc_xml.strip() else None
+            except ElementTree.ParseError:
                 targets = self._parse_pass(
-                    disc_xml, existing_targets=targets,
-                    on_progress=on_progress, stage="Host discovery",
+                    disc_xml, on_progress=on_progress, stage="Host discovery",
                 )
-        for target in targets.values():
-            if target.reachability == "unknown":
-                target.reachability = "no_response"
+            else:
+                if discovery_root is None or discovery_root.tag != "nmaprun":
+                    targets = {}
+                else:
+                    targets = {ip: HostTarget(ip=ip) for ip in ips}
+                    targets = self._parse_pass(
+                        disc_xml, existing_targets=targets,
+                        on_progress=on_progress, stage="Host discovery",
+                    )
+            for target in targets.values():
+                if target.reachability == "unknown":
+                    target.reachability = "no_response"
 
         # UDP is a separate, explicitly enabled pass because even a small UDP
         # sweep can take substantially longer than TCP discovery. Keep it in
@@ -422,6 +517,17 @@ class IterativeNmapScanner:
                 self.clue_engine.ingest_port_service(
                     target, svc, source="nmap_discovery",
                 )
+                if http_sampling and svc.state == "open" and svc.family == ServiceFamily.WEB:
+                    result = sample_http_behavior(
+                        target.ip,
+                        svc,
+                        timeout_seconds=3.0,
+                        origin_url=origin_url,
+                    )
+                    payload = result.to_dict()
+                    svc.assessments.append(payload)
+                    for clue in result.evidence:
+                        svc.add_clue(clue)
 
         open_count = sum(
             1 for t in targets.values() for s in t.ports.values() if s.state == "open"
@@ -441,6 +547,16 @@ class IterativeNmapScanner:
         # ── Stage 2: narrowing + follow-ups ───────────────────────────────
         probing_started = time.perf_counter()
         for ip, target in targets.items():
+            if self._deadline is not None and time.perf_counter() >= self._deadline:
+                emit(f"[!] Deep-probing {ip} skipped_budget: assessment time budget exhausted.")
+                if vuln_checks:
+                    for service in target.ports.values():
+                        if service.state == "open" and service.protocol == "tcp":
+                            _record_vuln_check_coverage(
+                                service, ip, "skipped_budget",
+                                "The assessment time budget expired before this check ran.",
+                            )
+                continue
             open_services = [
                 s for s in target.ports.values()
                 if s.state == "open" and s.protocol == "tcp"
@@ -456,6 +572,11 @@ class IterativeNmapScanner:
                      "firewalled/tarpitted; skipping deep-probe.")
                 if vuln_checks:
                     emit(f"[!] {ip}: targeted vulnerability checks skipped because the open-port results are noisy.")
+                    for service in open_services:
+                        _record_vuln_check_coverage(
+                            service, ip, "incomplete",
+                            "Targeted checks were skipped because the host had more than 200 open TCP ports.",
+                        )
                 continue
 
             if len(open_ports) > MAX_DEEP_PROBE_PORTS:
@@ -477,6 +598,13 @@ class IterativeNmapScanner:
                 )
 
             scanned_ports = {int(port) for port in open_ports}
+            if vuln_checks:
+                for service in open_services:
+                    if service.port not in scanned_ports:
+                        _record_vuln_check_coverage(
+                            service, ip, "incomplete",
+                            "Targeted check omitted by the bounded deep-probe port limit.",
+                        )
 
             # Mark previously-open ports as "unknown" so a dead port that
             # Nmap omits from this pass (because of --open) gets reconciled.
@@ -534,7 +662,15 @@ class IterativeNmapScanner:
                     or svc.port not in scanned_ports
                 ):
                     continue
-                scripts = self.clue_engine.follow_up_scripts_for_port(svc)
+                remaining_seconds = (
+                    self._deadline - time.perf_counter()
+                    if self._deadline is not None
+                    else None
+                )
+                scripts = self.clue_engine.follow_up_scripts_for_port(
+                    svc,
+                    remaining_seconds,
+                )
                 if not scripts:
                     svc.follow_up_ran = True
                     continue
@@ -542,6 +678,9 @@ class IterativeNmapScanner:
                 follow_groups.setdefault(key, []).append(svc.port)
 
             for scripts_key, port_list in follow_groups.items():
+                if self._deadline is not None and time.perf_counter() >= self._deadline:
+                    emit(f"[!] Follow-up on {ip}:{','.join(map(str, port_list))} skipped_budget: assessment time budget exhausted.")
+                    continue
                 script_csv = ",".join(scripts_key)
                 port_csv_f = ",".join(str(p) for p in sorted(port_list))
                 emit(f"[2/4] Clue follow-up on {ip}:{port_csv_f} -> {script_csv}")
@@ -585,15 +724,38 @@ class IterativeNmapScanner:
                         or svc.port not in scanned_ports
                     ):
                         continue
-                    scripts = _targeted_vuln_scripts(svc)
+                    remaining_seconds = (
+                        self._deadline - time.perf_counter()
+                        if self._deadline is not None
+                        else None
+                    )
+                    scripts = self.clue_engine.vulnerability_scripts_for_port(
+                        svc,
+                        remaining_seconds,
+                    )
                     if scripts:
                         vuln_groups.setdefault(tuple(sorted(scripts)), []).append(svc.port)
+                    else:
+                        _record_vuln_check_coverage(
+                            svc, ip, "not_applicable",
+                            "No allowlisted vulnerability script matched the identified service.",
+                        )
                 if not vuln_groups:
                     emit(
                         f"[2/4] {ip}: vulnerability checks requested, but no "
                         "allowlisted scripts matched the identified service products; skipped."
                     )
                 for scripts_key, port_list in vuln_groups.items():
+                    if self._deadline is not None and time.perf_counter() >= self._deadline:
+                        emit(f"[!] Vulnerability checks on {ip}:{','.join(map(str, port_list))} skipped_budget: assessment time budget exhausted.")
+                        for port in port_list:
+                            _record_vuln_check_coverage(
+                                target.get_or_create_port(port, "tcp"),
+                                ip,
+                                "skipped_budget",
+                                "The assessment time budget expired before this check ran.",
+                            )
+                        continue
                     script_csv = ",".join(scripts_key)
                     port_csv_v = ",".join(str(port) for port in sorted(port_list))
                     stage = f"Targeted vulnerability checks {ip}:{port_csv_v}"
@@ -612,6 +774,23 @@ class IterativeNmapScanner:
                         on_progress=on_progress,
                         stage=stage,
                     )
+                    try:
+                        vuln_root = ElementTree.fromstring(vuln_xml)
+                        finished = vuln_root.find("./runstats/finished")
+                        check_status = (
+                            "completed"
+                            if vuln_root.tag == "nmaprun"
+                            and (finished is None or finished.get("exit") == "success")
+                            else "incomplete"
+                        )
+                        check_reason = (
+                            "Allowlisted targeted vulnerability scripts completed."
+                            if check_status == "completed"
+                            else "Nmap reported an incomplete targeted vulnerability check."
+                        )
+                    except ElementTree.ParseError:
+                        check_status = "incomplete"
+                        check_reason = "Nmap returned invalid XML for the targeted vulnerability check."
                     self._parse_pass(
                         vuln_xml, existing_targets=targets,
                         on_progress=on_progress, stage=stage,
@@ -620,6 +799,9 @@ class IterativeNmapScanner:
                         refreshed = target.get_or_create_port(port, "tcp")
                         self.clue_engine.ingest_port_service(
                             target, refreshed, source="nmap_vuln_check",
+                        )
+                        _record_vuln_check_coverage(
+                            refreshed, ip, check_status, check_reason,
                         )
 
         emit(f"[2/4] Deep probing and follow-ups completed in {time.perf_counter() - probing_started:.1f}s.")

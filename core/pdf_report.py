@@ -35,6 +35,13 @@ def _text(value: Any) -> str:
     return text.replace("\n", "<br/>") or "—"
 
 
+def _bounded_text(value: Any, limit: int = 600) -> str:
+    text = str(value if value is not None else "")
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "..."
+
+
 def _paragraph(value: Any, style: ParagraphStyle) -> Paragraph:
     return Paragraph(_text(value), style)
 
@@ -210,6 +217,38 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
         ],
     ]
     story.append(_table(coverage_rows, [58 * mm, 224 * mm]))
+    story.extend(_section("Vulnerability intelligence (not confirmation)", styles))
+    vulnerability_rows = [[
+        _paragraph("CVE", styles["CellWhite"]),
+        _paragraph("Target / service", styles["CellWhite"]),
+        _paragraph("Applicability", styles["CellWhite"]),
+        _paragraph("Local module availability", styles["CellWhite"]),
+        _paragraph("Evidence", styles["CellWhite"]),
+    ]]
+    for finding in session.vulnerability_findings[:40]:
+        modules = finding.get("local_msf_modules") or []
+        evidence = list(finding.get("evidence") or [])
+        sources = finding.get("evidence_sources") or []
+        if sources:
+            evidence.append("Sources: " + ", ".join(map(str, sources)))
+        vulnerability_rows.append([
+            _paragraph(_bounded_text(finding.get("cve_id", ""), 80), styles["Cell"]),
+            _paragraph(_bounded_text(finding.get("target", ""), 120), styles["Cell"]),
+            _paragraph(_bounded_text(finding.get("status", "unknown"), 80), styles["Cell"]),
+            _paragraph(_bounded_text(", ".join(map(str, modules[:5])) or "No local match", 300), styles["Cell"]),
+            _paragraph(_bounded_text("; ".join(map(str, evidence)), 500), styles["Cell"]),
+        ])
+    if len(session.vulnerability_findings) > 40:
+        vulnerability_rows.append([
+            _paragraph(f"{len(session.vulnerability_findings) - 40} additional finding(s) are in the JSON report.", styles["Cell"]),
+            *[_paragraph("—", styles["Cell"])] * 4,
+        ])
+    if len(vulnerability_rows) == 1:
+        vulnerability_rows.append([
+            _paragraph("No CVE/service applicability records were produced.", styles["Cell"]),
+            *[_paragraph("—", styles["Cell"])] * 4,
+        ])
+    story.append(_table(vulnerability_rows, [35 * mm, 44 * mm, 42 * mm, 76 * mm, 85 * mm]))
     relevant_events = [
         event for event in session.scan_events
         if any(token in event.lower() for token in (
@@ -293,9 +332,11 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
         for cand in sorted(session.candidates, key=lambda item: item.score, reverse=True):
             evidence = list(cand.reasons)
             if cand.matched_cves:
-                evidence.append("Target CVEs matched: " + ", ".join(cand.matched_cves))
+                evidence.append("Target CVEs matched: " + ", ".join(cand.matched_cves[:20]))
             if cand.module_cves:
-                evidence.append("Module CVE references: " + ", ".join(cand.module_cves))
+                evidence.append("Module CVE references: " + ", ".join(cand.module_cves[:20]))
+                if len(cand.module_cves) > 20:
+                    evidence.append(f"... {len(cand.module_cves) - 20} additional CVE references")
             evidence += [f"Product: {cand.matched_product} {cand.matched_version}".strip()]
             rows.append([
                 _paragraph(f"{cand.target_ip}:{cand.port}/{cand.protocol}", styles["Cell"]),
@@ -305,7 +346,7 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
                     f"{cand.module_rank} / {cand.module_type} / {cand.module_scope}",
                     styles["Cell"],
                 ),
-                _paragraph("\n".join(item for item in evidence if item), styles["Cell"]),
+                _paragraph(_bounded_text("\n".join(item for item in evidence if item), 1200), styles["Cell"]),
             ])
         story.append(_table(rows, [43 * mm, 17 * mm, 77 * mm, 38 * mm, 84 * mm]))
     else:
@@ -327,9 +368,9 @@ def write_pdf_report(session: Any, path: str | Path) -> Path:
                 _paragraph(f"{cand.target_ip}:{cand.port}/{cand.protocol}\n{cand.module}", styles["Cell"]),
                 _paragraph(status.replace("_", " "), verdict_style),
                 _paragraph(str(getattr(verdict.confidence, "value", verdict.confidence)), styles["Cell"]),
-                _paragraph(verdict.method, styles["Cell"]),
-                _paragraph(verdict.summary, styles["Cell"]),
-                _paragraph("\n".join(verdict.evidence), styles["Cell"]),
+                _paragraph(_bounded_text(verdict.method, 120), styles["Cell"]),
+                _paragraph(_bounded_text(verdict.summary, 500), styles["Cell"]),
+                _paragraph("\n".join(_bounded_text(item, 300) for item in verdict.evidence[:10]), styles["Cell"]),
             ])
         story.append(_table(rows, [45 * mm, 24 * mm, 22 * mm, 30 * mm, 75 * mm, 64 * mm]))
     else:

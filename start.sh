@@ -8,10 +8,17 @@ cd "$SCRIPT_DIR"
 # Metasploit requires root for raw-socket operations and certain modules.
 # Re-exec the entire script under sudo, preserving env and the venv Python,
 # so every subprocess (nmap, msfconsole) also runs as root from the start.
-if [ "$(id -u)" -ne 0 ]; then
+UPDATE_CVE_DB=0
+for arg in "$@"; do
+    if [ "$arg" = "--update-cve-db" ]; then
+        UPDATE_CVE_DB=1
+    fi
+done
+if [ "$UPDATE_CVE_DB" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
     echo "[*] Not running as root — re-launching with sudo..."
     exec sudo \
         PYTHONPATH="${PYTHONPATH:-}" \
+        XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}" \
         MSF_MODULES_PATH="${MSF_MODULES_PATH:-}" \
         MSFCONSOLE_PATH="${MSFCONSOLE_PATH:-}" \
         LHOST="${LHOST:-}" \

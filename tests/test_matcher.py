@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from core.models import Clue, HostTarget, ServiceFamily
-from scanner.matcher import StrictCandidateMatcher
+from scanner.matcher import StrictCandidateMatcher, assess_cve_applicability
 
 
 class MatcherTests(unittest.TestCase):
@@ -41,12 +41,159 @@ class MatcherTests(unittest.TestCase):
             }
         }
 
-        ranked = self.matcher.match_port(target, svc, modules, nvd_by_cve=nvd_by_cve)
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            modules,
+            nvd_by_cve=nvd_by_cve,
+            module_metadata={
+                modules[0]: {"cves": ["CVE-2021-41773"]},
+            },
+        )
         self.assertEqual([c.module for c in ranked], ["exploit/multi/http/apache_normalize_path_rce"])
         self.assertIn("CVE-2021-41773", ranked[0].matched_cves)
         self.assertGreaterEqual(ranked[0].score, 65.0)
         self.assertEqual(ranked[0].version_status, "affected")
         self.assertEqual(ranked[0].matched_version, "2.4.49")
+        self.assertTrue(any("CVE-2021-41773" in reason for reason in ranked[0].reasons))
+
+    def test_applicability_requires_exact_product_identity_and_in_range_version(self) -> None:
+        target = HostTarget(ip="192.0.2.90")
+        svc = target.get_or_create_port(443)
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.cpe = ["cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"]
+        record = {
+            "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+            "version_ranges": [{
+                "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                "versionEndIncluding": "2.4.49",
+            }],
+        }
+        result = assess_cve_applicability(svc, record)
+        self.assertEqual(result["status"], "potentially_applicable")
+        self.assertEqual(result["identity"], "exact")
+
+        svc.cpe = ["cpe:2.3:a:nginx:nginx:2.4.49:*:*:*:*:*:*:*"]
+        result = assess_cve_applicability(svc, record)
+        self.assertEqual(result["status"], "product_mismatch")
+
+    def test_module_does_not_inherit_same_vendor_unrelated_cves(self) -> None:
+        target = HostTarget(ip="192.0.2.91")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.cpe = ["cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"]
+        svc.family = ServiceFamily.WEB
+        svc.nse_cves = ["CVE-2021-41773", "CVE-2024-11111"]
+        nvd = {
+            "CVE-2021-41773": {
+                "description": "Path traversal in Apache HTTP Server.",
+                "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+                "version_ranges": [{
+                    "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                    "versionStartIncluding": "2.4.49",
+                    "versionEndIncluding": "2.4.49",
+                }],
+            },
+            "CVE-2024-11111": {
+                "description": "Authentication bypass in Apache HTTP Server.",
+                "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+                "version_ranges": [{
+                    "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                    "versionStartIncluding": "2.4.49",
+                    "versionEndIncluding": "2.4.49",
+                }],
+            },
+        }
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            ["exploit/multi/http/apache_normalize_path_rce"],
+            nvd_by_cve=nvd,
+            module_metadata={
+                "exploit/multi/http/apache_normalize_path_rce": {
+                    "cves": ["CVE-2021-41773"],
+                },
+            },
+        )
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0].matched_cves, ["CVE-2021-41773"])
+
+    def test_service_cve_does_not_match_unrelated_apache_exploit_modules(self) -> None:
+        target = HostTarget(ip="192.0.2.93")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.41"
+        svc.cpe = ["cpe:2.3:a:apache:http_server:2.4.41:*:*:*:*:*:*:*"]
+        svc.family = ServiceFamily.WEB
+        svc.add_clue(Clue(
+            source="nvd_cpe",
+            kind="cve",
+            value="CVE-2020-11984",
+        ))
+        nvd = {
+            "CVE-2020-11984": {
+                "description": "Apache HTTP Server 2.4.32 to 2.4.44 mod_proxy_uwsgi issue.",
+                "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+                "version_ranges": [{
+                    "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                    "versionStartIncluding": "2.4.32",
+                    "versionEndIncluding": "2.4.44",
+                }],
+            },
+        }
+        modules = [
+            "exploit/multi/http/apache_mod_cgi_bash_env_exec",
+            "exploit/multi/http/apache_normalize_path_rce",
+            "exploit/linux/persistence/apache_htaccess",
+        ]
+        metadata = {
+            modules[0]: {"cves": ["CVE-2014-6271", "CVE-2014-6278"]},
+            modules[1]: {"cves": ["CVE-2021-41773", "CVE-2021-42013"]},
+            modules[2]: {"module_type": "local", "cves": []},
+        }
+
+        self.assertEqual(
+            self.matcher.match_port(
+                target, svc, modules, nvd_by_cve=nvd, module_metadata=metadata,
+            ),
+            [],
+        )
+
+    def test_nvd_cpe_cve_outside_observed_range_is_not_a_module_cve_match(self) -> None:
+        target = HostTarget(ip="192.0.2.92")
+        svc = target.get_or_create_port(80)
+        svc.service_name = "http"
+        svc.product = "Apache httpd"
+        svc.version = "2.4.49"
+        svc.cpe = ["cpe:2.3:a:apache:http_server:2.4.49:*:*:*:*:*:*:*"]
+        svc.family = ServiceFamily.WEB
+        svc.add_clue(Clue(
+            source="nvd_cpe",
+            kind="cve",
+            value="CVE-2024-11111",
+        ))
+        nvd = {
+            "CVE-2024-11111": {
+                "description": "Path traversal in Apache HTTP Server.",
+                "cpes": ["cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*"],
+                "version_ranges": [{
+                    "criteria": "cpe:2.3:a:apache:http_server:*:*:*:*:*:*:*:*",
+                    "versionStartIncluding": "2.4.50",
+                }],
+            }
+        }
+        ranked = self.matcher.match_port(
+            target,
+            svc,
+            ["exploit/multi/http/apache_cve_2024_11111_path_traversal"],
+            nvd_by_cve=nvd,
+        )
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0].matched_cves, [])
 
     def test_version_outside_matching_nvd_range_is_not_marked_affected(self) -> None:
         target = HostTarget(ip="192.0.2.31")
@@ -66,8 +213,13 @@ class MatcherTests(unittest.TestCase):
                 }],
             }
         }
+        module = "exploit/multi/http/apache_generic"
         ranked = self.matcher.match_port(
-            target, svc, ["exploit/multi/http/apache_generic"], nvd_by_cve=nvd
+            target,
+            svc,
+            [module],
+            nvd_by_cve=nvd,
+            module_metadata={module: {"cves": ["CVE-2024-12345"]}},
         )
         self.assertEqual(len(ranked), 1)
         self.assertEqual(ranked[0].version_status, "outside_range")
@@ -91,8 +243,13 @@ class MatcherTests(unittest.TestCase):
                 }],
             }
         }
+        module = "exploit/multi/http/apache_generic"
         ranked = self.matcher.match_port(
-            target, svc, ["exploit/multi/http/apache_generic"], nvd_by_cve=nvd
+            target,
+            svc,
+            [module],
+            nvd_by_cve=nvd,
+            module_metadata={module: {"cves": ["CVE-2024-12345"]}},
         )
         self.assertEqual(len(ranked), 1)
         self.assertEqual(ranked[0].version_status, "unknown")
@@ -117,8 +274,13 @@ class MatcherTests(unittest.TestCase):
                 }],
             }
         }
+        module = "exploit/multi/http/apache_generic"
         ranked = self.matcher.match_port(
-            target, svc, ["exploit/multi/http/apache_generic"], nvd_by_cve=nvd
+            target,
+            svc,
+            [module],
+            nvd_by_cve=nvd,
+            module_metadata={module: {"cves": ["CVE-2024-12345"]}},
         )
         self.assertEqual(len(ranked), 1)
         self.assertEqual(ranked[0].version_status, "unknown")
@@ -143,8 +305,13 @@ class MatcherTests(unittest.TestCase):
                 }],
             }
         }
+        module = "exploit/multi/http/apache_generic"
         ranked = self.matcher.match_port(
-            target, svc, ["exploit/multi/http/apache_generic"], nvd_by_cve=nvd
+            target,
+            svc,
+            [module],
+            nvd_by_cve=nvd,
+            module_metadata={module: {"cves": ["CVE-2024-12345"]}},
         )
         self.assertEqual(len(ranked), 1)
         self.assertEqual(ranked[0].version_status, "affected")
@@ -177,6 +344,86 @@ class MatcherTests(unittest.TestCase):
         modules = ["exploit/windows/smb/ms17_010_eternalblue"]
         ranked = self.matcher.match_port(target, svc, modules)
         self.assertEqual(ranked, [])
+
+    def test_cve_match_does_not_override_service_platform_or_product_guards(self) -> None:
+        target = HostTarget(ip="192.0.2.93", os_name="Windows Server 2022", os_accuracy=95)
+        smb = target.get_or_create_port(445)
+        smb.service_name = "microsoft-ds"
+        smb.product = "Samba"
+        smb.family = ServiceFamily.SMB
+        smb.nse_cves = ["CVE-2017-0144"]
+        cve_metadata = {"cves": ["CVE-2017-0144"]}
+
+        self.assertEqual(
+            self.matcher.match_port(
+                target,
+                smb,
+                ["exploit/multi/http/apache_generic_issue"],
+                module_metadata={
+                    "exploit/multi/http/apache_generic_issue": cve_metadata,
+                },
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.matcher.match_port(
+                target,
+                smb,
+                ["exploit/linux/smb/ms17_010_eternalblue"],
+                module_metadata={
+                    "exploit/linux/smb/ms17_010_eternalblue": cve_metadata,
+                },
+            ),
+            [],
+        )
+
+        inferred_target = HostTarget(ip="192.0.2.94")
+        iis = inferred_target.get_or_create_port(80)
+        iis.service_name = "http"
+        iis.product = "Windows Server IIS"
+        iis.family = ServiceFamily.WEB
+        ssh = inferred_target.get_or_create_port(22)
+        ssh.service_name = "ssh"
+        ssh.product = "OpenSSH"
+        ssh.family = ServiceFamily.SSH
+        ssh_module = "exploit/linux/ssh/openssh_userauth"
+        self.assertEqual(
+            self.matcher.match_port(inferred_target, ssh, [ssh_module]),
+            [],
+        )
+
+        ssh_target = HostTarget(ip="192.0.2.95", os_name="Linux", os_accuracy=95)
+        ssh = ssh_target.get_or_create_port(22)
+        ssh.service_name = "ssh"
+        ssh.product = "OpenSSH"
+        ssh.family = ServiceFamily.SSH
+        ssh.nse_cves = ["CVE-2024-12345"]
+        noisy_module = "exploit/multi/ssh/firefox_ssh_auth"
+        self.assertEqual(
+            self.matcher.match_port(
+                ssh_target,
+                ssh,
+                [noisy_module],
+                module_metadata={noisy_module: {"cves": ["CVE-2024-12345"]}},
+            ),
+            [],
+        )
+
+        web = target.get_or_create_port(80)
+        web.service_name = "http"
+        web.product = "Apache httpd"
+        web.family = ServiceFamily.WEB
+        web.nse_cves = ["CVE-2024-12345"]
+        wordpress_module = "exploit/multi/http/wordpress_plugin_upload"
+        self.assertEqual(
+            self.matcher.match_port(
+                target,
+                web,
+                [wordpress_module],
+                module_metadata={wordpress_module: {"cves": ["CVE-2024-12345"]}},
+            ),
+            [],
+        )
 
     def test_generic_get_token_does_not_match_unrelated_web_exploits(self) -> None:
         target = HostTarget(ip="192.0.2.80")

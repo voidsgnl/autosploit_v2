@@ -1,0 +1,22 @@
+{
+  "msf_options": {
+    "LHOST": "{{LHOST}}",
+    "LPORT": "{{LPORT}}"
+  },
+  "msf_module_options": {
+    "*": {
+      "RHOSTS": "{{TARGET_IP}}",
+      "RPORT": "{{TARGET_PORT}}",
+      "VHOST": "",
+      "TARGETURI": "",
+      "SSL": "",
+      "USERNAME": "",
+      "PASSWORD": ""
+    },
+    "exploit/multi/http/example": {
+      "TARGETURI": "/",
+      "VHOST": "app.example.test",
+      "SSL": "true"
+    }
+  }
+}

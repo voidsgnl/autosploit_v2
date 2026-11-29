@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import tempfile
 import unittest
+import json
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -69,7 +70,7 @@ class PipelineIntegrationTests(unittest.TestCase):
             closed_port_xml = '''<nmaprun><host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/><ports><port protocol="tcp" portid="4280"><state state="closed"/></port></ports></host></nmaprun>'''
             args = parse_args([
                 "-t", "127.0.0.1", "-p", "4280", "--report-dir",
-                str(tmp_path / "reports"),
+                str(tmp_path / "reports"), "-y",
             ])
 
             def fake_run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
@@ -87,6 +88,110 @@ class PipelineIntegrationTests(unittest.TestCase):
             self.assertIn("4280/tcp", output.getvalue())
             report = next((tmp_path / "reports").glob("report_*.json"))
             self.assertIn('"reachability": "up"', report.read_text(encoding="utf-8"))
+
+    def test_ubuntu_cpe_cve_is_reported_at_host_os_not_service_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            modules_file = tmp_path / "modules.txt"
+            modules_file.write_text("exploit/linux/does_not_match\n", encoding="utf-8")
+            os_cpe = "cpe:2.3:o:canonical:ubuntu_linux:20.04:*:*:*:*:*:*:*"
+            xml = f"""<nmaprun><host><status state="up"/>
+              <address addr="127.0.0.1" addrtype="ipv4"/>
+              <os><osmatch name="Linux" accuracy="97"><osclass type="general purpose"
+                vendor="Linux" osfamily="Linux" accuracy="94" arch="x86_64">
+                <cpe>{os_cpe}</cpe>
+              </osclass></osmatch></os>
+              <ports>
+                <port protocol="tcp" portid="22"><state state="open"/>
+                  <service name="ssh" product="OpenSSH" version="8.2p1 Ubuntu 4ubuntu0.13"
+                    extrainfo="Ubuntu Linux"/>
+                </port>
+                <port protocol="tcp" portid="3306"><state state="open"/>
+                  <service name="mysql" product="MySQL" version="8.0.42-0ubuntu0.20.04.1"/>
+                </port>
+              </ports></host></nmaprun>"""
+            cve_id = "CVE-2021-99999"
+            local_cve_id = "CVE-2022-12345"
+            nvd_record = {
+                cve_id: {
+                    "cve_id": cve_id,
+                    "description": "Test OS vulnerability",
+                    "cpes": [os_cpe],
+                    "version_ranges": [],
+                }
+            }
+            args = parse_args([
+                "-t", "127.0.0.1", "--report-dir", str(tmp_path / "reports"),
+                "--modules-file", str(modules_file), "--dry-run", "-y",
+            ])
+
+            def fake_run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=xml, stderr="")
+
+            with patch("scanner.nmap_runner.IterativeNmapScanner._default_run", side_effect=fake_run):
+                with patch("autosploit.NvdClient.get_cves_for_cpe", return_value=nvd_record):
+                    with patch(
+                        "autosploit.CveBinToolClient.local_database_ready",
+                        return_value=True,
+                    ):
+                        with patch(
+                            "autosploit.CveBinToolClient.lookup_components",
+                            return_value=[{
+                                "vendor": "canonical",
+                                "product": "ubuntu_linux",
+                                "version": "20.04",
+                                "cve_id": local_cve_id,
+                                "severity": "HIGH",
+                                "score": "8.1",
+                                "source": "REDHAT",
+                                "description": "Additional local database CVE",
+                            }],
+                        ):
+                            with patch("autosploit.discover_msf_module_metadata", return_value={}):
+                                with patch(
+                                    "autosploit.MetasploitRunner.search_exploit_modules",
+                                    return_value=([], {}, "", 0),
+                                ):
+                                    rc = run_pipeline(args)
+
+            self.assertEqual(rc, 0)
+            report_path = next((tmp_path / "reports").glob("report_*.json"))
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            target = report["targets"]["127.0.0.1"]
+            self.assertEqual(target["os_name"], "Ubuntu Linux")
+            self.assertEqual(target["os_version"], "20.04")
+            coverage = {
+                item["check"]: item["status"]
+                for item in report["scan_coverage"]["checks"]
+            }
+            self.assertEqual(coverage["targeted_nse_vulnerability_checks"], "not_run")
+            self.assertEqual(coverage["metasploit_check"], "not_applicable")
+            self.assertEqual(coverage["cve_bin_tool_local_enrichment"], "completed")
+            inventory_item = next(
+                item for item in report["cve_inventory"]
+                if item["cve_id"] == cve_id
+            )
+            self.assertEqual(inventory_item["affected_os_hosts"], ["127.0.0.1:os"])
+            self.assertEqual(inventory_item["affected_services_observed"], [])
+            finding = next(
+                item for item in report["vulnerability_findings"]
+                if item["cve_id"] == cve_id
+            )
+            self.assertEqual(finding["target"], "127.0.0.1:os")
+            local_inventory_item = next(
+                item for item in report["cve_inventory"]
+                if item["cve_id"] == local_cve_id
+            )
+            self.assertFalse(local_inventory_item["nvd_record_found"])
+            self.assertTrue(local_inventory_item["cve_bin_tool_record_found"])
+            self.assertEqual(
+                local_inventory_item["affected_os_hosts"],
+                ["127.0.0.1:os"],
+            )
+            self.assertEqual(
+                report["cve_bin_tool_findings"][0]["source"],
+                "REDHAT",
+            )
 
 
 if __name__ == "__main__":

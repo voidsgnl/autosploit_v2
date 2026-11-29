@@ -132,14 +132,14 @@ def stage1_discovery(n_targets: int) -> Generator[tuple[Progress, object], None,
     prog = _spinner_progress()
     with prog:
         task = prog.add_task(
-            f"[1–2/4] Nmap discovery and service probing ({n_targets} target(s))",
+            f"[1–2/4] Scan ({n_targets} target(s))",
             total=None,
             detail="initializing",
         )
         try:
             yield prog, task  # type: ignore[misc]
         finally:
-            prog.update(task, description="[1–2/4] Nmap scanning", detail="done")
+            prog.update(task, description="[1–2/4] Scan", detail="done")
 
 
 @contextmanager
@@ -148,7 +148,7 @@ def stage2_deep_probe(n_hosts: int) -> Generator[tuple[Progress, object], None, 
     prog = _bar_progress(complete_style="bold cyan")
     with prog:
         task = prog.add_task(
-            "[2/4] Deep probing hosts",
+            "[2/4] Probe",
             total=max(n_hosts, 1),
             detail="queued",
         )
@@ -164,7 +164,7 @@ def stage3_matching(n_services: int) -> Generator[tuple[Progress, object], None,
     prog = _bar_progress(complete_style="bold magenta")
     with prog:
         task = prog.add_task(
-            "[3/4] Matching candidates",
+            "[3/4] Match",
             total=max(n_services, 1),
             detail="scoring",
         )
@@ -180,7 +180,7 @@ def stage4_verification(n_candidates: int) -> Generator[tuple[Progress, object],
     prog = _bar_progress(complete_style="bold green")
     with prog:
         task = prog.add_task(
-            "[4/4] Verifying candidates",
+            "[4/4] Verify",
             total=max(n_candidates, 1),
             detail="checking",
         )

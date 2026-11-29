@@ -43,6 +43,7 @@ AutoSploit v2 discovers network services, correlates service and threat-intellig
 - NVD 2.0 lookup by observed CVE and precise product/version CPE
 - NVD affected-version range correlation
 - Product, version, CPE, and CVE correlation
+- Per-service CVE applicability assessments separate from module candidates
 - TTL-based local NVD caching
 
 </td>
@@ -110,6 +111,13 @@ NVD_API_KEY=your_nvd_key
 
 `.env` is excluded by `.gitignore` and should never be committed.
 
+Use `config/msf_options.example.json` as a template for Metasploit verification or
+exploit settings. Copy the values you need into your selected config file. Global
+`msf_options` apply broadly; `msf_module_options["*"]` supplies shared defaults,
+and a module-specific entry overrides them. Supported placeholders are
+`{{TARGET_IP}}`, `{{TARGET_PORT}}`, `{{LHOST}}`, and `{{LPORT}}`. Empty example
+values are ignored. Credentials and payload choices should be supplied explicitly.
+
 ### Run a safe dry-run
 
 ```bash
@@ -140,6 +148,15 @@ The default `standard` profile scans Nmap's top 1000 TCP ports. An explicit
 `--ports` value overrides the profile's port scope. Thorough scans can take
 substantially longer, especially across filtered networks.
 
+Add `--time-budget MINUTES` to cap Nmap assessment time. If the budget expires,
+remaining deep probes and follow-ups are skipped and recorded in the report's
+coverage section. The default `0` leaves the scan-profile timeouts unchanged.
+
+Use `--resume-report report_<run-id>.json` to reuse hosts and open services from a
+saved report, skip initial port discovery, and continue service probing, matching,
+and reporting. The saved targets pass through the normal authorization gate. If
+targets are also supplied, they must match the report exactly.
+
 Add `--udp-scan` to also scan Nmap's top 50 UDP ports and identify UDP service
 versions. UDP scans are slower and may report `open|filtered` when the target
 does not return a response.
@@ -147,6 +164,38 @@ does not return a response.
 Service probing uses version detection, Nmap's default scripts, OS fingerprinting,
 and scoped follow-up scripts. Add `--aggressive-scan` to use Nmap's `-A` mode,
 which also enables traceroute.
+
+Ubuntu package/banner evidence can supplement Nmap OS fingerprinting; generic SSH
+banners alone do not identify Linux. Versioned OS CPEs are queried separately for
+host-level CVE findings, so they are not attributed to an unrelated service port.
+The report's coverage distinguishes targeted checks that were not requested,
+not applicable to identified services, completed, or skipped/incomplete. A missing
+local Metasploit module is reported separately and does not mean the host is clear.
+
+### HTTP response sampling
+
+```bash
+sudo ./start.sh -t 192.168.1.10 --http-sampling --dry-run
+```
+
+`--http-sampling` sends two bounded requests to discovered web services and records
+status, redirect, WAF/CDN, and rate-limit evidence. Use `--origin-url` only for an
+explicitly authorized origin or test environment:
+
+```bash
+sudo ./start.sh -t 192.168.1.10 --http-sampling --origin-url https://192.168.1.10:8443/
+```
+
+The origin URL must use HTTP or HTTPS and its host must match the authorized target
+scope. Credentials and URL fragments are rejected.
+
+Optional specialist adapters can preserve their runtime and coverage in the JSON
+and PDF reports:
+
+```bash
+sudo ./start.sh -t 192.168.1.10 --dry-run --zap-path /path/to/zap-baseline.py
+sudo ./start.sh -t 192.168.1.10 --dry-run --greenbone-path /usr/bin/gvm-cli
+```
 
 ### Opt in to targeted vulnerability probes
 
@@ -159,6 +208,26 @@ when the scan identifies a matching product. These checks send active probes,
 including when `--dry-run` is set (that flag controls Metasploit verification and
 execution). AutoSploit reports when no check matched or when a target was
 skipped; it does not run Nmap's broad `vuln` script category.
+
+### Update and use local CVE data
+
+Install cve-bin-tool separately, refresh its local data when convenient, then
+opt in to offline enrichment during a scan:
+
+```bash
+./.venv/bin/python -m pip install cve-bin-tool
+./start.sh --update-cve-db
+sudo ./start.sh -t 192.168.1.10 --dry-run
+```
+
+The update command refreshes cve-bin-tool's own local vulnerability database.
+After an initialized local database is present, scans automatically query it offline
+for precise versioned application and OS CPEs. Matching CVEs and their sources are
+added to AutoSploit's report and used when matching CVE references in installed
+Metasploit modules. `--use-cve-bin-tool` forces the lookup even when no initialized
+cache is detected. These database matches are unconfirmed leads, not proof that a
+CVE is exploitable or unaffected by a vendor backport. The update does not add
+modules to Metasploit. Use `--cve-bin-tool-path` if the executable is not on `PATH`.
 
 ### Scan a CIDR range
 
@@ -213,36 +282,54 @@ post-session commands from the workflow (`sysinfo`, `getuid`, `ipconfig`,
 Metasploit process. Commands that do not apply to the session type or target OS
 may report an error; Metasploit output is included in the session report.
 
+Exploit execution is a separate opt-in action. By default, the tool reports
+verification results and candidate options without executing modules. Add
+`--verify` to run live Metasploit check methods. Add `--exploit` as well to enable
+the separate interactive exploit authorization gate; `--yes` does not
+automatically approve exploitation. `--exploit` requires `--verify`.
+
 ## 🧭 Command Reference
 
-| Option | Description |
-|:--|:--|
-| `-t, --target` | IP, hostname, comma-separated targets, or CIDR range |
-| `-T, --targets-file` | File containing targets; `#` lines are comments |
-| `-p, --ports` | Ports or ranges to scan; defaults to Nmap's top 1000 |
-| `--scan-profile` | Nmap depth: `quick` (top 100), `standard` (top 1000), or `thorough` (all TCP ports with longer timeouts) |
-| `--udp-scan` | Also scan and identify Nmap's top 50 UDP ports; this can take several minutes |
-| `--aggressive-scan` | Use Nmap `-A` during service probing, including default scripts and traceroute |
-| `--vuln-checks` | Opt in to allowlisted service-specific Nmap vulnerability probes |
-| `--os-detection` | Run Nmap OS fingerprinting (default) |
-| `--no-os-detection` | Skip Nmap OS fingerprinting |
-| `--max-hosts` | Maximum CIDR hosts to expand; default `4096` |
-| `--modules-file` | Metasploit module paths, one per line |
-| `--msf-path` | Explicit `msfconsole` binary path |
-| `--ruby-exec` | Run `msfconsole` through Ruby |
-| `--sudo` | Prefix Metasploit invocations with `sudo -n` |
-| `--workspace` | Metasploit workspace; default `default` |
-| `--lhost` | Local listener IP |
-| `--lport` | Local listener port; default `4444` |
-| `--msf-option NAME=VALUE` | Set an additional Metasploit module option; repeat for multiple options |
-| `--msf-module-option MODULE:NAME=VALUE` | Set an option for one Metasploit module only |
-| `--msf-auxiliary-checks` | Opt in to targeted SMB, RDP, and SMTP Metasploit checks |
-| `--max-candidates-per-service` | Maximum ranked candidates; default `5` |
-| `--min-score` | Minimum candidate score; default `1.0` |
-| `--dry-run` | Skip live checks and exploitation |
-| `-y, --yes` | Auto-approve authorized verification prompts |
-| `--report-dir` | Session JSON output directory |
-| `--config` | JSON configuration file |
+| Short | Long option | Description |
+|:--|:--|:--|
+| `-t` | `--target` | IP, hostname, comma-separated targets, or CIDR range |
+| `-T` | `--targets-file` | File containing targets; `#` lines are comments |
+| `-m` | `--max-hosts` | Maximum CIDR hosts to expand; default `4096` |
+| `-p` | `--ports` | Ports or ranges to scan; defaults to Nmap's top 1000 |
+| `-P` | `--scan-profile` | Nmap depth: `quick` (top 100), `standard` (top 1000), or `thorough` (all TCP ports with longer timeouts) |
+| `-B` | `--time-budget` | Optional assessment time budget in minutes |
+| `-R` | `--resume-report` | Resume service probing from a prior JSON report |
+| `-V` | `--vuln-checks` | Opt in to allowlisted service-specific Nmap vulnerability probes |
+| `-O` | `--os-detection` | Run Nmap OS fingerprinting (default) |
+| `-N` | `--no-os-detection` | Skip Nmap OS fingerprinting |
+| `-u` | `--udp-scan` | Also scan and identify Nmap's top 50 UDP ports; this can take several minutes |
+| `-A` | `--aggressive-scan` | Use Nmap `-A` during service probing, including default scripts and traceroute |
+| `-H` | `--http-sampling` | Send two bounded HTTP requests to discovered web services |
+| `-U` | `--origin-url` | Explicit in-scope origin/test URL for HTTP sampling and ZAP |
+| `-Z` | `--zap-path` | Optional OWASP ZAP baseline executable or Python script |
+| `-G` | `--greenbone-path` | Optional Greenbone/gvm-cli executable |
+| `-F` | `--modules-file` | Metasploit module paths, one per line |
+| `-M` | `--msf-path` | Explicit `msfconsole` binary path |
+| `-r` | `--ruby-exec` | Run `msfconsole` through Ruby |
+| `-s` | `--sudo` | Prefix Metasploit invocations with `sudo -n` |
+| `-w` | `--workspace` | Metasploit workspace; default `default` |
+| `-L` | `--lhost` | Local listener IP |
+| `-l` | `--lport` | Local listener port; default `4444` |
+| `-o` | `--msf-option NAME=VALUE` | Set an additional Metasploit module option; repeat for multiple options |
+| `-q` | `--msf-module-option MODULE:NAME=VALUE` | Set an option for one Metasploit module only |
+| `-X` | `--msf-auxiliary-checks` | Opt in to targeted SMB, RDP, and SMTP Metasploit checks |
+| `-c` | `--max-candidates-per-port` | Maximum ranked candidates per port; default `5` |
+| `-S` | `--min-score` | Minimum candidate score; default `20.0` |
+| `-d` | `--dry-run` | Skip live checks and exploitation |
+| `-e` | `--exploit` | Enable exploit execution after verification and interactive authorization; off by default |
+| `-v` | `--verify` | Run live Metasploit module check methods; off by default |
+| `-y` | `--yes` | Auto-approve authorized verification prompts |
+| `-D` | `--report-dir` | Session JSON output directory |
+| `-C` | `--config` | JSON configuration file |
+| `-n` | `--include-nvd` | Include the large NVD CVE record dump in the session report |
+| — | `--use-cve-bin-tool` | Force local cve-bin-tool enrichment when no initialized cache is detected |
+| — | `--cve-bin-tool-path` | Path to the cve-bin-tool executable |
+| — | `--update-cve-db` | Update cve-bin-tool's local vulnerability feeds and exit |
 
 Display the complete built-in help:
 
@@ -276,6 +363,7 @@ Each run writes a machine-readable `report_*.json` and a formatted
 - **PDF sections:** run summary, host reachability, discovered services, ranked module candidates,
   verification verdicts, authorized execution results, and run notes
 - **JSON contents:** full targets, clues, candidates, verdicts, executions, and errors
+- Runtime progress is concise; detailed scan events remain in the JSON report.
 - **PDF support:** installed with the standard Python dependencies (`reportlab`)
 
 Generated `reports/` output is excluded by `.gitignore`.
@@ -304,6 +392,20 @@ are requested interactively with their Metasploit descriptions before the
 check. Leaving a value blank skips the check; non-interactive runs report the
 missing options instead. Prompted values are kept for the current process and
 redacted from saved Metasploit output.
+
+CVE intelligence is reported separately from module candidates. A service/CVE
+pair is marked potentially applicable only when its observed CPE identity and
+version fit NVD criteria; unavailable or ambiguous version evidence remains
+uncertain. A module match is a verification option, not proof of vulnerability.
+Service CVEs are linked to modules only when the module explicitly references
+the same CVE; shared product names or overlapping description terms are not
+enough to treat an unrelated module as a match.
+Passive CVE/CPE correlation alone produces an inconclusive verdict; only an
+explicit targeted check can elevate fallback analysis.
+An exact CVE string does not override service-family, product-exclusive, or
+known-platform compatibility checks. OS mismatch filtering uses explicit or
+unambiguous platform evidence; generic OpenSSH/SSH fingerprints are not treated
+as proof that a host runs Linux.
 
 For example, the installed Barracuda SMTP exploit requires a recipient address
 (`MAILTO`) without a default. Supply the address for your authorized test target:

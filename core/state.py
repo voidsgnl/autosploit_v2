@@ -13,6 +13,7 @@ from typing import Any
 
 from core.models import (
     CandidateModule,
+    CoverageRecord,
     HostTarget,
     PipelineConfig,
     VerificationVerdict,
@@ -38,14 +39,23 @@ class RunSessionState:
     dry_run: bool = False
     targets: dict[str, HostTarget] = field(default_factory=dict)
     nvd_by_cve: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cve_bin_tool_findings: list[dict[str, Any]] = field(default_factory=list)
+    cve_inventory: list[dict[str, Any]] = field(default_factory=list)
+    vulnerability_findings: list[dict[str, Any]] = field(default_factory=list)
     candidates: list[CandidateModule] = field(default_factory=list)
     verdicts: list[VerificationVerdict] = field(default_factory=list)
     exploit_results: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     scan_profile: str = "standard"
+    time_budget_minutes: int = 0
     scan_scope: str = "top 1000 TCP ports"
     vulnerability_checks_enabled: bool = False
     scan_events: list[str] = field(default_factory=list)
+    coverage: list[CoverageRecord] = field(default_factory=list)
+    checkpoints: list[dict[str, Any]] = field(default_factory=list)
+    scan_authorized: bool = False
+    verification_authorized: bool = False
+    exploit_authorized: bool = False
 
     # ── mutators ───────────────────────────────────────────────────────────
     def record_error(self, message: str) -> None:
@@ -55,6 +65,40 @@ class RunSessionState:
     def record_scan_event(self, message: str) -> None:
         if message and len(self.scan_events) < 1000:
             self.scan_events.append(str(message))
+
+    def record_coverage(
+        self,
+        check: str,
+        status: str,
+        *,
+        source: str = "",
+        target: str = "",
+        service: str = "",
+        reason: str = "",
+        duration_seconds: float | None = None,
+    ) -> None:
+        """Record check coverage; status is completed/not_applicable/blocked/timed_out/skipped_budget/not_run."""
+        allowed = {"completed", "incomplete", "not_applicable", "blocked", "timed_out", "skipped_budget", "not_run"}
+        if status not in allowed:
+            raise ValueError(f"unsupported coverage status: {status}")
+        self.coverage.append(CoverageRecord(
+            check=check,
+            status=status,
+            source=source,
+            target=target,
+            service=service,
+            reason=reason,
+            duration_seconds=duration_seconds,
+        ))
+
+    def record_checkpoint(self, stage: str, status: str, details: str = "") -> None:
+        """Persist a lightweight resumability checkpoint after each pipeline stage."""
+        self.checkpoints.append({
+            "stage": str(stage),
+            "status": str(status),
+            "details": str(details),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        })
 
     def add_target(self, target: HostTarget) -> None:
         if target.ip and target.ip not in self.targets:
@@ -79,6 +123,8 @@ class RunSessionState:
                 "hostname": target.hostname,
                 "os_name": target.os_name,
                 "os_accuracy": target.os_accuracy,
+                "os_version": target.os_version,
+                "os_cpes": list(target.os_cpes),
                 "architecture": target.architecture,
                 "architecture_accuracy": target.architecture_accuracy,
                 "clues": [_jsonify(c.__dict__) for c in target.clues],
@@ -99,6 +145,7 @@ class RunSessionState:
                         "nse_cves": list(svc.nse_cves),
                         "follow_up_ran": svc.follow_up_ran,
                         "clues": [_jsonify(cl.__dict__) for cl in svc.clues],
+                        "assessments": [_jsonify(item) for item in svc.assessments],
                     }
                     for key, svc in target.ports.items()
                 },
@@ -115,13 +162,24 @@ class RunSessionState:
             "scan_coverage": {
                 "profile": self.scan_profile,
                 "scope": self.scan_scope,
+                "time_budget_minutes": self.time_budget_minutes,
                 "targeted_vulnerability_checks_enabled": self.vulnerability_checks_enabled,
                 "events": list(self.scan_events),
+                "checks": [item.to_dict() for item in self.coverage],
             },
             "targets": self._serialize_targets(),
             "candidates": [c.to_dict() for c in self.candidates],
+            "cve_inventory": [_jsonify(item) for item in self.cve_inventory],
+            "vulnerability_findings": [_jsonify(item) for item in self.vulnerability_findings],
+            "cve_bin_tool_findings": [_jsonify(item) for item in self.cve_bin_tool_findings],
             "verdicts": [v.to_dict() for v in self.verdicts],
             "exploit_results": [_jsonify(r) for r in self.exploit_results],
+            "checkpoints": [_jsonify(item) for item in self.checkpoints],
+            "authorization": {
+                "scan": self.scan_authorized,
+                "verification": self.verification_authorized,
+                "exploit": self.exploit_authorized,
+            },
             "errors": list(self.errors),
         }
         if include_nvd:
@@ -178,7 +236,11 @@ def create_session_state(config: PipelineConfig) -> RunSessionState:
         workspace=config.workspace or "default",
         dry_run=config.dry_run,
         scan_profile=config.scan_profile,
+        time_budget_minutes=config.time_budget_minutes,
         vulnerability_checks_enabled=config.vuln_checks,
+        scan_authorized=config.scan_authorized,
+        verification_authorized=config.verification_authorized,
+        exploit_authorized=config.exploit_authorized,
     )
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -44,6 +45,58 @@ class Clue:
     value: str
     confidence: float = 0.5
     metadata: dict[str, Any] = field(default_factory=dict)
+    observed_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    observation_type: str = "observed"
+
+
+@dataclass
+class CoverageRecord:
+    """Outcome of an assessment check, including why it could not complete."""
+
+    check: str
+    status: str
+    source: str = ""
+    target: str = ""
+    service: str = ""
+    reason: str = ""
+    recorded_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    duration_seconds: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify(asdict(self))
+
+
+@dataclass
+class AssessmentFinding:
+    """A normalized assessor finding distinct from a verification verdict."""
+
+    title: str
+    observed: bool
+    severity: str = "unknown"
+    evidence: list[str] = field(default_factory=list)
+    source: str = "assessor"
+    uncertainty: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonify(asdict(self))
+
+
+@dataclass
+class AssessmentResult:
+    """Normalized output contract for service-family assessors."""
+
+    findings: list[AssessmentFinding] = field(default_factory=list)
+    evidence: list[Clue] = field(default_factory=list)
+    coverage: list[CoverageRecord] = field(default_factory=list)
+    follow_up_options: list[dict[str, Any]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "findings": [item.to_dict() for item in self.findings],
+            "evidence": [_jsonify(item.__dict__) for item in self.evidence],
+            "coverage": [item.to_dict() for item in self.coverage],
+            "follow_up_options": [_jsonify(item) for item in self.follow_up_options],
+        }
 
 
 @dataclass
@@ -63,6 +116,7 @@ class PortService:
     nse_cves: list[str] = field(default_factory=list)
     follow_up_ran: bool = False
     clues: list[Clue] = field(default_factory=list)
+    assessments: list[dict[str, Any]] = field(default_factory=list)
 
     def add_clue(self, clue: Clue) -> None:
         for existing in self.clues:
@@ -91,6 +145,8 @@ class HostTarget:
     architecture_accuracy: int = 0
     ports: dict[str, PortService] = field(default_factory=dict)
     clues: list[Clue] = field(default_factory=list)
+    os_version: str = ""
+    os_cpes: list[str] = field(default_factory=list)
 
     def port_key(self, port: int, protocol: str = "tcp") -> str:
         return f"{port}/{protocol.lower()}"
@@ -153,7 +209,28 @@ class CandidateModule:
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-safe dict representation; coerces sets/tuples/enums."""
-        return _jsonify(asdict(self))
+        payload = _jsonify(asdict(self))
+        options: list[dict[str, Any]] = [{
+            "action": "review_evidence",
+            "available": True,
+            "requires": [],
+            "impact": "Read-only review of the match reasons and observed evidence.",
+        }]
+        options.append({
+            "action": "metasploit_check",
+            "available": self.supports_check,
+            "requires": ["Metasploit installed", "target in authorized scope"],
+            "impact": "Runs the module's check method when supported; may send network probes.",
+        })
+        options.append({
+            "action": "exploit",
+            "available": True,
+            "enabled_by_default": False,
+            "requires": ["--exploit", "interactive authorization", *self.prerequisites],
+            "impact": "Runs the selected exploit module and may change or access the target.",
+        })
+        payload["verification_options"] = options
+        return payload
 
 
 @dataclass
@@ -205,4 +282,8 @@ class PipelineConfig:
     min_score: float = 20.0
     max_candidates_per_port: int = 5
     scan_profile: str = "standard"
+    time_budget_minutes: int = 0
     vuln_checks: bool = False
+    scan_authorized: bool = False
+    verification_authorized: bool = False
+    exploit_authorized: bool = False
